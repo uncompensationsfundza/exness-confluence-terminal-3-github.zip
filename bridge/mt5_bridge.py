@@ -21,6 +21,14 @@ import sys
 import time
 from typing import Dict, List, Literal, Optional
 
+for _stream_name in ("stdout", "stderr"):
+    _stream = getattr(sys, _stream_name, None)
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 import numpy as np
 import numpy._core
 import numpy._core.multiarray
@@ -627,7 +635,7 @@ def print_startup_banner(port: int, token: str, show_token: bool = False) -> Non
         if mt5.initialize():
             acc = mt5.account_info()
             if acc is not None:
-                acc_summary = f"#{acc.login} ({acc.server}) · {map_trade_mode(acc.trade_mode)}"
+                acc_summary = f"#{acc.login} ({acc.server}) | {map_trade_mode(acc.trade_mode)}"
     except Exception:
         pass
 
@@ -636,7 +644,7 @@ def print_startup_banner(port: int, token: str, show_token: bool = False) -> Non
     token_display = token if can_display_raw else f"{masked} (redacted from logs)"
 
     print("=" * 72)
-    print(" Exness Confluence Terminal — Independent Local MT5 Bridge")
+    print(" Exness Confluence Terminal - Independent Local MT5 Bridge")
     print("=" * 72)
     print(f" Local Bridge URL   : http://{BRIDGE_HOST}:{port}")
     print(f" Token File         : {get_token_file_path()}")
@@ -714,6 +722,6 @@ if __name__ == "__main__":
         "port": args.port,
         "log_level": "warning",
     }
-    if sys.stderr is None or sys.stdout is None:
+    if getattr(sys, "frozen", False) or sys.stderr is None or sys.stdout is None:
         uvicorn_kwargs["log_config"] = None
     uvicorn.run(app, **uvicorn_kwargs)

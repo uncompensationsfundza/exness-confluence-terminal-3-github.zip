@@ -120,8 +120,9 @@ jobs:
 
             # 4. Launch installed mt5_bridge.exe without preset MT5_BRIDGE_TOKEN so it generates local bridge_token.key
             Remove-Item Env:MT5_BRIDGE_TOKEN -ErrorAction SilentlyContinue
+            $ciBridgePort = 18766
             $bridgeProc = Start-Process -FilePath $instBridge `
-              -ArgumentList "--port", "18765" `
+              -ArgumentList "--port", "$ciBridgePort" `
               -RedirectStandardOutput $bridgeStdout `
               -RedirectStandardError $bridgeStderr `
               -PassThru -WindowStyle Hidden
@@ -129,31 +130,45 @@ jobs:
             $tokenFile = Join-Path $isolatedAppData "ExnessConfluenceTerminal\bridge_token.key"
             $tokenReady = $false
             for ($i = 0; $i -lt 30; $i++) {
-              Start-Sleep -Milliseconds 300
+              if ($bridgeProc.HasExited) { break }
               if (Test-Path $tokenFile) {
-                $tokenReady = $true
-                break
+                $candidate = (Get-Content -Raw $tokenFile -ErrorAction SilentlyContinue)
+                if ($candidate -and $candidate.Trim().Length -ge 64) {
+                  $tokenReady = $true
+                  break
+                }
               }
+              Start-Sleep -Milliseconds 300
             }
             if (-not $tokenReady) {
-              throw "Installed mt5_bridge.exe did not generate local bridge_token.key"
+              if (Test-Path $bridgeStdout) { Write-Host "--- bridge stdout ---"; Get-Content $bridgeStdout }
+              if (Test-Path $bridgeStderr) { Write-Host "--- bridge stderr ---"; Get-Content $bridgeStderr }
+              throw "Installed mt5_bridge.exe did not generate local bridge_token.key (exited=$($bridgeProc.HasExited), code=$($bridgeProc.ExitCode))"
             }
             $localToken = (Get-Content -Raw $tokenFile).Trim()
-            if ($localToken.Length -lt 64) {
-              throw "Generated bridge_token.key length invalid ($($localToken.Length))"
-            }
 
             # Verify /health?allow_offline=1 with generated token and 401 without token
             $healthOk = $false
+            $lastHealthErr = ""
             for ($i = 0; $i -lt 30; $i++) {
+              if ($bridgeProc.HasExited) {
+                $lastHealthErr = "Process exited early with code $($bridgeProc.ExitCode)"
+                break
+              }
               Start-Sleep -Milliseconds 400
               try {
-                $r = Invoke-WebRequest -Uri "http://127.0.0.1:18765/health?allow_offline=1" `
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:$ciBridgePort/health?allow_offline=1" `
                   -Headers @{ "X-Bridge-Token" = $localToken } -UseBasicParsing
                 if ($r.StatusCode -eq 200) { $healthOk = $true; break }
-              } catch {}
+              } catch {
+                $lastHealthErr = $_.Exception.Message
+              }
             }
-            if (-not $healthOk) { throw "Installed mt5_bridge.exe /health?allow_offline=1 failed" }
+            if (-not $healthOk) {
+              if (Test-Path $bridgeStdout) { Write-Host "--- bridge stdout ---"; Get-Content $bridgeStdout }
+              if (Test-Path $bridgeStderr) { Write-Host "--- bridge stderr ---"; Get-Content $bridgeStderr }
+              throw "Installed mt5_bridge.exe /health?allow_offline=1 failed: $lastHealthErr"
+            }
 
             # Confirm raw token never leaked into bridge stdout/stderr logs
             foreach ($logFile in @($bridgeStdout, $bridgeStderr)) {
@@ -165,7 +180,7 @@ jobs:
             # 5. Launch installed node.exe + server.cjs pointed at the bridge (no MT5 terminal on CI runner)
             $env:NODE_ENV = "production"
             $env:PORT = "3000"
-            $env:MT5_BRIDGE_URL = "http://127.0.0.1:18765"
+            $env:MT5_BRIDGE_URL = "http://127.0.0.1:$ciBridgePort"
             $env:MT5_BRIDGE_TOKEN = $localToken
             $serverProc = Start-Process -FilePath $instNode `
               -ArgumentList "server.cjs" `
@@ -175,14 +190,25 @@ jobs:
               -PassThru -WindowStyle Hidden
 
             $srvOk = $false
+            $lastSrvErr = ""
             for ($i = 0; $i -lt 30; $i++) {
+              if ($serverProc.HasExited) {
+                $lastSrvErr = "Server process exited early with code $($serverProc.ExitCode)"
+                break
+              }
               Start-Sleep -Milliseconds 400
               try {
                 $resp = Invoke-WebRequest -Uri "http://127.0.0.1:3000/api/health" -UseBasicParsing
                 if ($resp.StatusCode -eq 200) { $srvOk = $true; break }
-              } catch {}
+              } catch {
+                $lastSrvErr = $_.Exception.Message
+              }
             }
-            if (-not $srvOk) { throw "Installed node.exe server.cjs failed health check" }
+            if (-not $srvOk) {
+              if (Test-Path $serverStdout) { Write-Host "--- server stdout ---"; Get-Content $serverStdout }
+              if (Test-Path $serverStderr) { Write-Host "--- server stderr ---"; Get-Content $serverStderr }
+              throw "Installed node.exe server.cjs failed health check: $lastSrvErr"
+            }
 
             $ws = Invoke-RestMethod -Uri "http://127.0.0.1:3000/api/workspace" -TimeoutSec 10
             if ($ws.risk.riskPerTradePct -ne 1.0) {

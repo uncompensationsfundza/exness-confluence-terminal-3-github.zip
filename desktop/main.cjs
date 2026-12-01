@@ -84,6 +84,8 @@ function startBundledServices(bridgeToken) {
       ...process.env,
       MT5_BRIDGE_TOKEN: bridgeToken,
       MT5_BRIDGE_PORT: String(BRIDGE_PORT),
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUTF8: '1',
     },
     windowsHide: true,
     stdio: ['ignore', bridgeLog, bridgeLog],
