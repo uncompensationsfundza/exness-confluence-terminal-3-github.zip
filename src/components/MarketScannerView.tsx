@@ -9,8 +9,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  AccountMode,
   AiAdvisoryResult,
   Candle,
+  CooldownStatus,
+  DataSourceMode,
   ExnessSymbolSpec,
   MarketCategory,
   SignalEvaluation,
@@ -21,14 +24,22 @@ export interface ScannedMarketItem {
   spec: ExnessSymbolSpec;
   evaluation: SignalEvaluation;
   recentCandles: Candle[];
+  dataSource?: DataSourceMode;
+  cooldownStatus?: CooldownStatus;
+  conditionsPassed?: string[];
+  conditionsFailed?: string[];
+  waitReason?: string | null;
 }
 
 interface MarketScannerViewProps {
   markets: ScannedMarketItem[];
   loading: boolean;
   dataSource: string;
+  dataError: string | null;
+  requestedMode: AccountMode;
   aiEnabledInStrategy: boolean;
   onRefreshScan: () => Promise<void>;
+  onEnableOfflineSandbox: (enabled: boolean) => Promise<void>;
   onExecuteSymbol: (symbol: string) => Promise<{ executed: boolean; message: string }>;
   onRequestAiReview: (symbol: string) => Promise<AiAdvisoryResult>;
 }
@@ -46,8 +57,11 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
   markets,
   loading,
   dataSource,
+  dataError,
+  requestedMode,
   aiEnabledInStrategy,
   onRefreshScan,
+  onEnableOfflineSandbox,
   onExecuteSymbol,
   onRequestAiReview,
 }) => {
@@ -173,6 +187,26 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
         </div>
       </div>
 
+      {dataError && (
+        <div className="border border-red-500/40 bg-red-500/10 rounded-lg p-4 text-xs flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="font-semibold text-red-400">
+              Live MT5 Market Data Unavailable ({dataSource})
+            </div>
+            <div className="text-red-300/90 font-mono">{dataError}</div>
+          </div>
+          {requestedMode === 'DEMO' && (
+            <button
+              type="button"
+              onClick={() => onEnableOfflineSandbox(true)}
+              className="px-3 py-1.5 rounded-md border border-amber-500/50 bg-amber-500/15 text-amber-300 font-medium hover:bg-amber-500/25 whitespace-nowrap"
+            >
+              Enable Offline Sandbox Demo
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Main Two-Column Workstation Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
         {/* Left: Exness Market Scanner Table */}
@@ -181,8 +215,22 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
             <span className="font-semibold text-slate-900 dark:text-slate-100">
               Exness Markets ({filtered.length})
             </span>
-            <span className="font-mono text-slate-500">
-              {dataSource === 'MT5_LOCAL_BRIDGE' ? 'Live MT5 Feed' : 'Historical Sandbox Feed'}
+            <span
+              className={`font-mono ${
+                dataSource === 'MT5_LOCAL_BRIDGE'
+                  ? 'text-emerald-500'
+                  : dataSource === 'HISTORICAL_SANDBOX_FEED'
+                    ? 'text-amber-500'
+                    : 'text-red-500'
+              }`}
+            >
+              {dataSource === 'MT5_LOCAL_BRIDGE'
+                ? 'Live MT5 Feed'
+                : dataSource === 'HISTORICAL_SANDBOX_FEED'
+                  ? 'Historical Sandbox Feed (DEMO Opt-In)'
+                  : dataSource === 'MT5_DATA_ERROR'
+                    ? 'Live MT5 Data Error'
+                    : 'MT5 Bridge Offline'}
             </span>
           </div>
 
@@ -202,7 +250,9 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                 {filtered.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                      No Exness markets match the active filter.
+                      {dataError
+                        ? 'Live MT5 markets blocked until MT5 bridge connects or Sandbox Demo is enabled.'
+                        : 'No Exness markets match the active filter.'}
                     </td>
                   </tr>
                 ) : (
@@ -319,6 +369,21 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {(selectedItem.cooldownStatus?.active || selectedItem.waitReason) && (
+                  <div className="mt-3 px-3 py-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F17] text-xs space-y-1">
+                    {selectedItem.cooldownStatus?.active && (
+                      <div className="font-mono text-amber-500">
+                        Cooldown Lock: {selectedItem.cooldownStatus.reason}
+                      </div>
+                    )}
+                    {selectedItem.waitReason && (
+                      <div className="text-slate-600 dark:text-slate-400">
+                        {selectedItem.waitReason}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {actionFeedback && (
                   <div

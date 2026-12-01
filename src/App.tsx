@@ -77,7 +77,8 @@ export default function App() {
 
   const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
   const [markets, setMarkets] = useState<ScannedMarketItem[]>([]);
-  const [dataSource, setDataSource] = useState<string>('HISTORICAL_SANDBOX_FEED');
+  const [dataSource, setDataSource] = useState<string>('MT5_UNAVAILABLE');
+  const [scanError, setScanError] = useState<string | null>(null);
   const [scanLoading, setScanLoading] = useState(false);
   const [realModalOpen, setRealModalOpen] = useState(false);
   const [emergencyModalOpen, setEmergencyModalOpen] = useState(false);
@@ -104,10 +105,16 @@ export default function App() {
     setScanLoading(true);
     try {
       const res = await fetch('/api/market/scan');
-      if (!res.ok) return;
+      if (!res.ok) {
+        setScanError(`Market scan HTTP ${res.status}`);
+        return;
+      }
       const data = await res.json();
       setMarkets(data.markets || []);
-      setDataSource(data.dataSource || 'HISTORICAL_SANDBOX_FEED');
+      setDataSource(data.dataSource || 'MT5_UNAVAILABLE');
+      setScanError(data.dataError || null);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'Market scan request failed');
     } finally {
       setScanLoading(false);
     }
@@ -121,6 +128,21 @@ export default function App() {
     }, 10000);
     return () => clearInterval(timer);
   }, [fetchWorkspace, fetchMarketScan]);
+
+  const handleEnableOfflineSandbox = async (enabled: boolean) => {
+    setBannerError(null);
+    const res = await fetch('/api/settings/sandbox-mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setBannerError(data.error || 'Unable to change offline sandbox mode.');
+      return;
+    }
+    await Promise.all([fetchWorkspace(), fetchMarketScan()]);
+  };
 
   const handleRunScanCycle = async () => {
     setBannerError(null);
@@ -516,7 +538,9 @@ export default function App() {
             <span className="text-xs font-mono text-slate-500">
               {bridge.status === 'CONNECTED'
                 ? 'MT5 Local Bridge Connected'
-                : 'MT5 Offline · Historical Sandbox Feed'}
+                : dataSource === 'HISTORICAL_SANDBOX_FEED'
+                  ? 'MT5 Offline · Sandbox Demo (Opt-In)'
+                  : 'MT5 Offline · Live Data Unavailable'}
             </span>
             <button
               type="button"
@@ -569,8 +593,11 @@ export default function App() {
               markets={markets}
               loading={scanLoading}
               dataSource={dataSource}
+              dataError={scanError}
+              requestedMode={workspace.requestedMode}
               aiEnabledInStrategy={strategy.enableAiConfirmation}
               onRefreshScan={fetchMarketScan}
+              onEnableOfflineSandbox={handleEnableOfflineSandbox}
               onExecuteSymbol={handleExecuteSymbol}
               onRequestAiReview={handleRequestAiReview}
             />

@@ -45,7 +45,7 @@ jobs:
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File installer\build_windows_installer.ps1
 
-      - name: Verify Bundled Runtimes & Smoke-Test Standalone Server
+      - name: Verify Installed Standalone App, Token Safety & Offline Bridge Behavior
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
@@ -63,43 +63,170 @@ jobs:
             }
           }
 
-          # Verify packaged mt5_bridge.exe frozen imports (numpy, numpy._core.multiarray, MetaTrader5, fastapi) and /health
-          $smokeFile = Join-Path $env:TEMP "ci_mt5_bridge_smoke.json"
-          if (Test-Path $smokeFile) { Remove-Item -Force $smokeFile }
-          $p = Start-Process -FilePath (Resolve-Path "dist-bridge\mt5_bridge.exe").Path `
-            -ArgumentList "--self-test", "--self-test-out", $smokeFile `
-            -Wait -PassThru -WindowStyle Hidden
-          if ($p.ExitCode -ne 0 -or -not (Test-Path $smokeFile)) {
-            throw "Packaged mt5_bridge.exe --self-test failed (exit $($p.ExitCode))"
+          # 1. Silently install the generated Inno Setup .exe into an isolated folder
+          $installDir = Join-Path $env:TEMP "ect-install-verify"
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+          $installerExe = (Resolve-Path "release\ExnessConfluenceTerminal-Setup-1.0.0.exe").Path
+          $instProc = Start-Process -FilePath $installerExe `
+            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir" `
+            -Wait -PassThru
+          if ($instProc.ExitCode -ne 0) {
+            throw "Inno Setup silent install failed with exit code $($instProc.ExitCode)"
           }
-          Get-Content $smokeFile
 
-          # Smoke-test bundled node.exe + server.cjs inside dist-server
-          $env:NODE_ENV = "production"
-          $proc = Start-Process -FilePath "dist-runtime\node.exe" `
-            -ArgumentList "server.cjs" `
-            -WorkingDirectory "dist-server" `
-            -PassThru -WindowStyle Hidden
+          $instElectron = Join-Path $installDir "ExnessConfluenceTerminal.exe"
+          $instBridge = Join-Path $installDir "resources\bridge\mt5_bridge.exe"
+          $instNode = Join-Path $installDir "resources\runtime\node.exe"
+          $instServerDir = Join-Path $installDir "resources\server"
+          $instServer = Join-Path $instServerDir "server.cjs"
+          $instHtml = Join-Path $instServerDir "dist\index.html"
+          foreach ($p in @($instElectron, $instBridge, $instNode, $instServer, $instHtml)) {
+            if (-not (Test-Path $p)) {
+              throw "Installed bundle missing file: $p"
+            }
+          }
+
+          # 2. Strip host Python & Node from PATH to prove zero external dependency execution
+          $origPath = $env:PATH
+          $origLocalAppData = $env:LOCALAPPDATA
+          $isolatedAppData = Join-Path $env:TEMP "ect-appdata-verify"
+          if (Test-Path $isolatedAppData) { Remove-Item -Recurse -Force $isolatedAppData }
+          New-Item -ItemType Directory -Force -Path $isolatedAppData | Out-Null
+
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $env:LOCALAPPDATA = $isolatedAppData
+          $bridgeStdout = Join-Path $env:TEMP "ect_bridge_stdout.log"
+          $bridgeStderr = Join-Path $env:TEMP "ect_bridge_stderr.log"
+          $serverStdout = Join-Path $env:TEMP "ect_server_stdout.log"
+          $serverStderr = Join-Path $env:TEMP "ect_server_stderr.log"
+          Remove-Item -Force $bridgeStdout, $bridgeStderr, $serverStdout, $serverStderr -ErrorAction SilentlyContinue
+
+          $bridgeProc = $null
+          $serverProc = $null
           try {
-            $ok = $false
-            for ($i = 0; $i -lt 20; $i++) {
-              Start-Sleep -Milliseconds 500
+            # 3. Packaged mt5_bridge.exe --self-test from installed location
+            $smokeFile = Join-Path $env:TEMP "ci_mt5_bridge_smoke.json"
+            if (Test-Path $smokeFile) { Remove-Item -Force $smokeFile }
+            $p = Start-Process -FilePath $instBridge `
+              -ArgumentList "--self-test", "--self-test-out", $smokeFile `
+              -Wait -PassThru -WindowStyle Hidden
+            if ($p.ExitCode -ne 0 -or -not (Test-Path $smokeFile)) {
+              throw "Installed mt5_bridge.exe --self-test failed (exit $($p.ExitCode))"
+            }
+            $selfTestJson = Get-Content -Raw $smokeFile | ConvertFrom-Json
+            if (-not $selfTestJson.ok -or -not $selfTestJson.frozen) {
+              throw "mt5_bridge.exe --self-test did not confirm frozen runtime success"
+            }
+
+            # 4. Launch installed mt5_bridge.exe without preset MT5_BRIDGE_TOKEN so it generates local bridge_token.key
+            Remove-Item Env:MT5_BRIDGE_TOKEN -ErrorAction SilentlyContinue
+            $bridgeProc = Start-Process -FilePath $instBridge `
+              -ArgumentList "--port", "18765" `
+              -RedirectStandardOutput $bridgeStdout `
+              -RedirectStandardError $bridgeStderr `
+              -PassThru -WindowStyle Hidden
+
+            $tokenFile = Join-Path $isolatedAppData "ExnessConfluenceTerminal\bridge_token.key"
+            $tokenReady = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Milliseconds 300
+              if (Test-Path $tokenFile) {
+                $tokenReady = $true
+                break
+              }
+            }
+            if (-not $tokenReady) {
+              throw "Installed mt5_bridge.exe did not generate local bridge_token.key"
+            }
+            $localToken = (Get-Content -Raw $tokenFile).Trim()
+            if ($localToken.Length -lt 64) {
+              throw "Generated bridge_token.key length invalid ($($localToken.Length))"
+            }
+
+            # Verify /health?allow_offline=1 with generated token and 401 without token
+            $healthOk = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Milliseconds 400
               try {
-                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:3000/api/health" -UseBasicParsing
-                if ($resp.StatusCode -eq 200) { $ok = $true; break }
+                $r = Invoke-WebRequest -Uri "http://127.0.0.1:18765/health?allow_offline=1" `
+                  -Headers @{ "X-Bridge-Token" = $localToken } -UseBasicParsing
+                if ($r.StatusCode -eq 200) { $healthOk = $true; break }
               } catch {}
             }
-            if (-not $ok) { throw "Bundled node.exe server.cjs failed health check" }
-            Write-Host "Bundled server.cjs smoke test passed."
+            if (-not $healthOk) { throw "Installed mt5_bridge.exe /health?allow_offline=1 failed" }
+
+            # Confirm raw token never leaked into bridge stdout/stderr logs
+            foreach ($logFile in @($bridgeStdout, $bridgeStderr)) {
+              if ((Test-Path $logFile) -and (Select-String -Path $logFile -SimpleMatch $localToken -Quiet)) {
+                throw "SECURITY FAILURE: Raw bridge token leaked to $logFile"
+              }
+            }
+
+            # 5. Launch installed node.exe + server.cjs pointed at the bridge (no MT5 terminal on CI runner)
+            $env:NODE_ENV = "production"
+            $env:PORT = "3000"
+            $env:MT5_BRIDGE_URL = "http://127.0.0.1:18765"
+            $env:MT5_BRIDGE_TOKEN = $localToken
+            $serverProc = Start-Process -FilePath $instNode `
+              -ArgumentList "server.cjs" `
+              -WorkingDirectory $instServerDir `
+              -RedirectStandardOutput $serverStdout `
+              -RedirectStandardError $serverStderr `
+              -PassThru -WindowStyle Hidden
+
+            $srvOk = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Milliseconds 400
+              try {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:3000/api/health" -UseBasicParsing
+                if ($resp.StatusCode -eq 200) { $srvOk = $true; break }
+              } catch {}
+            }
+            if (-not $srvOk) { throw "Installed node.exe server.cjs failed health check" }
+
+            $ws = Invoke-RestMethod -Uri "http://127.0.0.1:3000/api/workspace" -TimeoutSec 10
+            if ($ws.risk.riskPerTradePct -ne 1.0) {
+              throw "Expected default riskPerTradePct=1.0, got $($ws.risk.riskPerTradePct)"
+            }
+            $scan = Invoke-RestMethod -Uri "http://127.0.0.1:3000/api/market/scan" -TimeoutSec 15
+            if ($scan.dataSource -ne "MT5_UNAVAILABLE") {
+              throw "Expected MT5_UNAVAILABLE when MT5 terminal is absent, got $($scan.dataSource)"
+            }
+
+            foreach ($logFile in @($serverStdout, $serverStderr)) {
+              if ((Test-Path $logFile) -and (Select-String -Path $logFile -SimpleMatch $localToken -Quiet)) {
+                throw "SECURITY FAILURE: Raw bridge token leaked to $logFile"
+              }
+            }
+
+            $report = @{
+              installerPath = "release/ExnessConfluenceTerminal-Setup-1.0.0.exe"
+              silentInstallVerified = $true
+              standaloneNoPathPythonNodeVerified = $true
+              bridgeSelfTest = $selfTestJson
+              localTokenGenerated = $true
+              tokenNotExposedInLogs = $true
+              defaultRiskPerTradePct = $ws.risk.riskPerTradePct
+              offlineBridgeDataSource = $scan.dataSource
+              liveMt5IpcOnCiRunner = "SKIPPED_NO_EXNESS_MT5_TERMINAL_ON_GITHUB_RUNNER"
+            } | ConvertTo-Json -Depth 6
+            Set-Content -Path "release/windows-ci-verification-report.json" -Value $report -Encoding UTF8
+            Write-Host $report
           } finally {
-            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            if ($serverProc -and -not $serverProc.HasExited) { Stop-Process -Id $serverProc.Id -Force }
+            if ($bridgeProc -and -not $bridgeProc.HasExited) { Stop-Process -Id $bridgeProc.Id -Force }
+            Remove-Item Env:MT5_BRIDGE_TOKEN -ErrorAction SilentlyContinue
+            $env:PATH = $origPath
+            $env:LOCALAPPDATA = $origLocalAppData
           }
 
       - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ExnessConfluenceTerminal-Setup-1.0.0-win64
-          path: release/ExnessConfluenceTerminal-Setup-1.0.0.exe
+          path: |
+            release/ExnessConfluenceTerminal-Setup-1.0.0.exe
+            release/windows-ci-verification-report.json
           if-no-files-found: error
 
       - name: Attach Installer to GitHub Release (on tag push)

@@ -36,6 +36,8 @@ export interface ExnessSymbolSpec {
   marginInitial: number; // Margin per 1.00 lot in account currency
   baseCurrency: string;
   quoteCurrency: string;
+  bridgeFetchedAtMs?: number;
+  tickTimeSec?: number;
 }
 
 export interface StrategyConfig {
@@ -184,6 +186,18 @@ export interface SignalEvaluation {
   snapshot: IndicatorSnapshot;
 }
 
+export interface CooldownStatus {
+  active: boolean;
+  sameBarLocked: boolean;
+  symbol: string;
+  direction: TradeDirection | 'NONE';
+  strategySignature: string;
+  remainingMs: number;
+  remainingMinutes: number;
+  expiresAtMs: number | null;
+  reason: string;
+}
+
 export interface RiskEvaluation {
   approved: boolean;
   lotSize: number;
@@ -191,6 +205,7 @@ export interface RiskEvaluation {
   estimatedMargin: number;
   checks: ConfluenceRuleResult[];
   rejectionReason: string | null;
+  cooldownStatus: CooldownStatus;
 }
 
 export interface AiAdvisoryResult {
@@ -202,22 +217,39 @@ export interface AiAdvisoryResult {
   latencyMs?: number;
 }
 
+export type DataSourceMode =
+  | 'MT5_LOCAL_BRIDGE'
+  | 'HISTORICAL_SANDBOX_FEED'
+  | 'MT5_UNAVAILABLE'
+  | 'MT5_DATA_ERROR';
+
 export interface AuditTrailEntry {
   id: string;
   timestamp: number;
   symbol: string;
   timeframe: Timeframe;
+  contextTimeframe?: Timeframe;
+  strategyName?: string;
+  dataSource?: DataSourceMode;
+  marketTimestampMs?: number;
+  closedBarTime?: number;
   accountMode: AccountMode;
   direction: TradeDirection | 'NONE';
   decision:
     | 'EXECUTED'
     | 'SIGNAL_READY'
+    | 'WAIT'
     | 'REJECTED_STRATEGY'
     | 'REJECTED_RISK'
     | 'REJECTED_AI_VETO'
     | 'BLOCKED_MODE_MISMATCH'
-    | 'EMERGENCY_STOP';
+    | 'EMERGENCY_STOP'
+    | 'MT5_DATA_ERROR';
   summary: string;
+  exactReason?: string;
+  conditionsPassed?: string[];
+  conditionsFailed?: string[];
+  cooldownStatus?: CooldownStatus;
   lotSize?: number;
   entryPrice?: number;
   stopLoss?: number;
@@ -242,6 +274,9 @@ export interface AccountInfo {
   tradeMode: AccountMode;
   dailyStartEquity: number;
   highWaterEquity: number;
+  realizedPnlToday?: number;
+  floatingPnl?: number;
+  baselineSource?: string;
   dailyPnl: number;
   dailyPnlPct: number;
   drawdownPct: number;
@@ -304,7 +339,7 @@ export interface ClosedTrade {
 export interface BridgeDiagnostics {
   status: 'CONNECTED' | 'DISCONNECTED' | 'AUTH_ERROR' | 'TERMINAL_NOT_FOUND';
   bridgeUrl: string;
-  dataSource: 'MT5_LOCAL_BRIDGE' | 'HISTORICAL_SANDBOX_FEED';
+  dataSource: DataSourceMode;
   terminalConnected: boolean;
   terminalPath: string | null;
   terminalBuild: number | null;

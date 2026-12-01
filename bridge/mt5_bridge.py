@@ -12,6 +12,7 @@ need Python installed on Windows.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hmac
 import json
 import os
@@ -259,34 +260,69 @@ def account():
     acc = mt5.account_info()
     if acc is None:
         raise HTTPException(status_code=503, detail="MT5 account_info() returned None")
+
+    realized_pnl_today = 0.0
+    try:
+        now_utc = datetime.now(timezone.utc)
+        day_start_utc = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+        deals = mt5.history_deals_get(day_start_utc, now_utc)
+        if deals:
+            out_entries = {getattr(mt5, "DEAL_ENTRY_OUT", 1), getattr(mt5, "DEAL_ENTRY_INOUT", 2)}
+            trade_types = {getattr(mt5, "DEAL_TYPE_BUY", 0), getattr(mt5, "DEAL_TYPE_SELL", 1)}
+            for d in deals:
+                if getattr(d, "entry", None) in out_entries and getattr(d, "type", None) in trade_types:
+                    realized_pnl_today += (
+                        float(getattr(d, "profit", 0.0) or 0.0)
+                        + float(getattr(d, "swap", 0.0) or 0.0)
+                        + float(getattr(d, "commission", 0.0) or 0.0)
+                        + float(getattr(d, "fee", 0.0) or 0.0)
+                    )
+    except Exception:
+        realized_pnl_today = 0.0
+
+    balance = float(acc.balance)
+    equity = float(acc.equity)
+    floating_pnl = float(getattr(acc, "profit", equity - balance) or (equity - balance))
+
     return {
         "login": acc.login,
         "server": acc.server,
         "name": acc.name,
         "currency": acc.currency,
         "leverage": acc.leverage,
-        "balance": float(acc.balance),
-        "equity": float(acc.equity),
+        "balance": balance,
+        "equity": equity,
         "margin": float(acc.margin),
         "freeMargin": float(acc.margin_free),
         "marginLevel": float(acc.margin_level or 0.0),
+        "realizedPnlToday": round(realized_pnl_today, 2),
+        "floatingPnl": round(floating_pnl, 2),
         "tradeMode": map_trade_mode(acc.trade_mode),
     }
 
 
 @app.get("/symbols", dependencies=[Depends(verify_local_auth)])
-def symbols(limit: int = Query(default=120, ge=1, le=500)):
+def symbols(limit: int = Query(default=80, ge=1, le=500)):
     ensure_mt5_initialized()
     all_syms = mt5.symbols_get()
     if all_syms is None:
-        return {"symbols": []}
+        return {"symbols": [], "bridgeFetchedAtMs": int(time.time() * 1000)}
+
+    # Prioritize already-subscribed Market Watch symbols first to prevent slow IPC sync timeouts
+    prioritized = sorted(all_syms, key=lambda item: (0 if item.visible else 1, item.name))
+    auto_selected = 0
+    max_auto_select = 25
+    fetched_at_ms = int(time.time() * 1000)
 
     results = []
-    for s in all_syms:
+    for s in prioritized:
         if s.trade_mode == mt5.SYMBOL_TRADE_MODE_DISABLED:
             continue
         if not s.visible:
+            if auto_selected >= max_auto_select:
+                continue
             mt5.symbol_select(s.name, True)
+            auto_selected += 1
         tick = mt5.symbol_info_tick(s.name)
         if tick is None or tick.bid <= 0 or tick.ask <= 0:
             continue
@@ -317,6 +353,8 @@ def symbols(limit: int = Query(default=120, ge=1, le=500)):
                 "bid": float(tick.bid),
                 "ask": float(tick.ask),
                 "tickTimestampMs": int(tick.time_msc),
+                "tickTimeSec": int(tick.time),
+                "bridgeFetchedAtMs": fetched_at_ms,
                 "tradeMode": trade_mode,
                 "marginInitial": float(margin_init),
                 "baseCurrency": s.currency_base,
@@ -326,7 +364,7 @@ def symbols(limit: int = Query(default=120, ge=1, le=500)):
         if len(results) >= limit:
             break
 
-    return {"symbols": results}
+    return {"symbols": results, "bridgeFetchedAtMs": fetched_at_ms}
 
 
 @app.get("/candles/{symbol}", dependencies=[Depends(verify_local_auth)])
@@ -345,6 +383,7 @@ def candles(
 
     tf_sec = TF_SECONDS[timeframe]
     now_sec = int(time.time())
+    fetched_at_ms = int(time.time() * 1000)
     out = []
     for idx, r in enumerate(rates):
         bar_time = int(r["time"])
@@ -361,7 +400,12 @@ def candles(
                 "isClosed": bool(is_closed),
             }
         )
-    return {"symbol": symbol, "timeframe": timeframe, "candles": out}
+    return {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "bridgeFetchedAtMs": fetched_at_ms,
+        "candles": out,
+    }
 
 
 @app.get("/positions", dependencies=[Depends(verify_local_auth)])
@@ -575,7 +619,7 @@ def emergency_flatten():
     return {"cancelledOrders": cancelled_orders, "closedPositions": closed_positions}
 
 
-def print_startup_banner(port: int, token: str) -> None:
+def print_startup_banner(port: int, token: str, show_token: bool = False) -> None:
     if sys.stdout is None:
         return
     acc_summary = "MT5 terminal not connected yet (start Exness MT5)"
@@ -587,18 +631,22 @@ def print_startup_banner(port: int, token: str) -> None:
     except Exception:
         pass
 
+    masked = f"{token[:6]}...{token[-4:]}" if len(token) >= 12 else "<redacted>"
+    can_display_raw = bool(show_token and sys.stdout.isatty())
+    token_display = token if can_display_raw else f"{masked} (redacted from logs)"
+
     print("=" * 72)
     print(" Exness Confluence Terminal — Independent Local MT5 Bridge")
     print("=" * 72)
     print(f" Local Bridge URL   : http://{BRIDGE_HOST}:{port}")
     print(f" Token File         : {get_token_file_path()}")
-    print(f" MT5_BRIDGE_TOKEN   : {token}")
+    print(f" MT5_BRIDGE_TOKEN   : {token_display}")
     print(f" MT5 Account Status : {acc_summary}")
     print("-" * 72)
     print(" For Google AI Studio Cloud Preview:")
     print(f"   1. Run: cloudflared tunnel --url http://{BRIDGE_HOST}:{port}")
     print("   2. Set MT5_BRIDGE_URL   = https://<your-tunnel>.trycloudflare.com")
-    print("   3. Set MT5_BRIDGE_TOKEN = <token printed above>")
+    print("   3. Read local token from: %LOCALAPPDATA%\\ExnessConfluenceTerminal\\bridge_token.key")
     print("=" * 72, flush=True)
 
 
@@ -649,6 +697,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Exness MT5 Local Execution Bridge")
     parser.add_argument("--port", type=int, default=BRIDGE_PORT)
     parser.add_argument("--rotate-token", action="store_true", help="Generate a fresh 256-bit bridge token")
+    parser.add_argument("--show-token", action="store_true", help="Display raw bridge token on interactive TTY only")
     parser.add_argument("--self-test", action="store_true", help="Verify frozen NumPy, MetaTrader5, and FastAPI imports and exit")
     parser.add_argument("--self-test-out", type=str, default=None, help="Optional JSON output path for --self-test")
     args = parser.parse_args()
@@ -659,7 +708,7 @@ if __name__ == "__main__":
     if args.rotate_token:
         BRIDGE_TOKEN = load_or_create_bridge_token(rotate=True)
 
-    print_startup_banner(args.port, BRIDGE_TOKEN)
+    print_startup_banner(args.port, BRIDGE_TOKEN, show_token=args.show_token)
     uvicorn_kwargs = {
         "host": BRIDGE_HOST,
         "port": args.port,

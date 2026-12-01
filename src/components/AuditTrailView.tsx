@@ -10,10 +10,12 @@ const DECISIONS: ('ALL' | AuditTrailEntry['decision'])[] = [
   'ALL',
   'EXECUTED',
   'SIGNAL_READY',
+  'WAIT',
   'REJECTED_RISK',
   'REJECTED_STRATEGY',
   'REJECTED_AI_VETO',
   'BLOCKED_MODE_MISMATCH',
+  'MT5_DATA_ERROR',
   'EMERGENCY_STOP',
 ];
 
@@ -65,10 +67,13 @@ export const AuditTrailView: React.FC<AuditTrailViewProps> = ({ entries }) => {
                 ? 'text-emerald-500'
                 : entry.decision === 'SIGNAL_READY'
                   ? 'text-blue-500'
-                  : entry.decision === 'EMERGENCY_STOP' ||
-                      entry.decision === 'BLOCKED_MODE_MISMATCH'
-                    ? 'text-red-500'
-                    : 'text-amber-500';
+                  : entry.decision === 'WAIT'
+                    ? 'text-slate-400'
+                    : entry.decision === 'EMERGENCY_STOP' ||
+                        entry.decision === 'BLOCKED_MODE_MISMATCH' ||
+                        entry.decision === 'MT5_DATA_ERROR'
+                      ? 'text-red-500'
+                      : 'text-amber-500';
 
             return (
               <div key={entry.id} className="text-xs">
@@ -104,7 +109,29 @@ export const AuditTrailView: React.FC<AuditTrailViewProps> = ({ entries }) => {
                 </button>
 
                 {isExpanded && (
-                  <div className="px-6 pb-4 pt-2 bg-slate-50/70 dark:bg-[#0B0F17] grid grid-cols-1 lg:grid-cols-2 gap-4 border-t border-slate-100 dark:border-slate-800/80">
+                  <div className="px-6 pb-4 pt-3 bg-slate-50/70 dark:bg-[#0B0F17] space-y-3 border-t border-slate-100 dark:border-slate-800/80">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                      <div>
+                        Data Source: <span className="text-slate-900 dark:text-slate-200">{entry.dataSource || 'UNKNOWN'}</span>
+                        {entry.marketTimestampMs ? ` · Market ${new Date(entry.marketTimestampMs).toLocaleTimeString()}` : ''}
+                      </div>
+                      <div>
+                        Strategy: <span className="text-slate-900 dark:text-slate-200">{entry.strategyName || entry.timeframe}</span>
+                      </div>
+                      <div className="md:col-span-2">
+                        Exact Reason: <span className="text-slate-900 dark:text-slate-200">{entry.exactReason || entry.summary}</span>
+                      </div>
+                      {entry.cooldownStatus && (
+                        <div className="md:col-span-2">
+                          Cooldown Status:{' '}
+                          <span className={entry.cooldownStatus.active ? 'text-amber-500' : 'text-emerald-500'}>
+                            {entry.cooldownStatus.reason}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     <div>
                       <div className="font-semibold text-slate-800 dark:text-slate-200 mb-2">
                         Deterministic Strategy Rules ({entry.rules.filter((r) => r.passed).length}/
@@ -163,6 +190,7 @@ export const AuditTrailView: React.FC<AuditTrailViewProps> = ({ entries }) => {
                           <span className="text-slate-500">{entry.aiAdvisory.rationale}</span>
                         </div>
                       )}
+                    </div>
                     </div>
                   </div>
                 )}

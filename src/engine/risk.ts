@@ -2,18 +2,201 @@ import {
   AccountInfo,
   AccountMode,
   ConfluenceRuleResult,
+  CooldownStatus,
   ExnessSymbolSpec,
   OpenPosition,
   RiskConfig,
   RiskEvaluation,
   SignalEvaluation,
+  StrategyConfig,
+  Timeframe,
+  TradeDirection,
 } from '../types/trading';
 
 export interface DuplicateTrackerEntry {
   symbol: string;
-  direction: string;
+  direction: TradeDirection | string;
+  timeframe: Timeframe;
+  strategySignature: string;
   closedBarTime: number;
   executedAtMs: number;
+}
+
+export function computeStrategySignature(strategy: StrategyConfig): string {
+  return [
+    'ExnessConfluenceV1',
+    strategy.executionTimeframe,
+    strategy.contextTimeframe,
+    `EMA(${strategy.emaFastPeriod},${strategy.emaSlowPeriod},${strategy.emaMacroPeriod})`,
+    `SMA(${strategy.smaConfirmPeriod})`,
+    `MOM(${strategy.bodyMomentumLookback},${strategy.bodyMomentumThreshold})`,
+    `ENG(${strategy.engulfingVolumeLookback},${strategy.strictBodyEngulfing ? 1 : 0})`,
+    `PIV(${strategy.pivotSource},${strategy.minPivotRoomR})`,
+    `ADR(${strategy.adrPeriod},${strategy.maxAdrConsumedPct})`,
+  ].join(':');
+}
+
+export function formatRemainingDuration(ms: number): string {
+  if (ms <= 0) return '0s';
+  const totalSec = Math.ceil(ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hrs}h ${remMins}m ${secs}s`;
+  }
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
+export function evaluateCooldownStatus(params: {
+  symbol: string;
+  direction: TradeDirection | 'NONE';
+  timeframe: Timeframe;
+  strategySignature: string;
+  closedBarTime: number;
+  duplicateCooldownMinutes: number;
+  recentExecutions: DuplicateTrackerEntry[];
+  nowMs?: number;
+}): CooldownStatus {
+  const {
+    symbol,
+    direction,
+    timeframe,
+    strategySignature,
+    closedBarTime,
+    duplicateCooldownMinutes,
+    recentExecutions,
+  } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const cooldownMs = Math.max(1, duplicateCooldownMinutes) * 60 * 1000;
+
+  let maxRemainingMs = 0;
+  let expiresAtMs: number | null = null;
+  let sameBarLocked = false;
+  let matchingDir: TradeDirection | 'NONE' = direction;
+
+  for (const ex of recentExecutions) {
+    // Strictly scoped to exact symbol + strategy identity (never blocks unrelated symbols or other strategies)
+    if (ex.symbol !== symbol) continue;
+    if (ex.strategySignature && ex.strategySignature !== strategySignature) continue;
+
+    // Direction scope: when checking a specific signal (BUY or SELL), only lock that same direction;
+    // when scanning a symbol in WAIT state (direction === 'NONE'), surface any active cooldown on this symbol/strategy.
+    const dirMatches = direction === 'NONE' || ex.direction === direction;
+    if (!dirMatches) continue;
+
+    if (
+      direction !== 'NONE' &&
+      ex.closedBarTime === closedBarTime &&
+      (!ex.timeframe || ex.timeframe === timeframe)
+    ) {
+      sameBarLocked = true;
+      matchingDir = ex.direction as TradeDirection;
+    }
+
+    const elapsed = nowMs - ex.executedAtMs;
+    if (elapsed >= 0 && elapsed < cooldownMs) {
+      const rem = cooldownMs - elapsed;
+      if (rem > maxRemainingMs) {
+        maxRemainingMs = rem;
+        expiresAtMs = ex.executedAtMs + cooldownMs;
+        matchingDir = ex.direction as TradeDirection;
+      }
+    }
+  }
+
+  const active = sameBarLocked || maxRemainingMs > 0;
+  const remainingMinutes = Number((maxRemainingMs / 60000).toFixed(2));
+  let reason = 'Clear (no active symbol/direction/strategy cooldown)';
+  if (sameBarLocked && maxRemainingMs > 0) {
+    reason = `Same closed candle (${closedBarTime}) already executed and ${duplicateCooldownMinutes}m cooldown active for ${symbol} ${matchingDir} (${formatRemainingDuration(maxRemainingMs)} remaining)`;
+  } else if (sameBarLocked) {
+    reason = `Same closed candle (${closedBarTime}) already executed for ${symbol} ${matchingDir} (${timeframe})`;
+  } else if (maxRemainingMs > 0) {
+    reason = `${duplicateCooldownMinutes}m duplicate cooldown active for ${symbol} ${matchingDir} (${timeframe}): ${formatRemainingDuration(maxRemainingMs)} remaining`;
+  }
+
+  return {
+    active,
+    sameBarLocked,
+    symbol,
+    direction: matchingDir,
+    strategySignature,
+    remainingMs: maxRemainingMs,
+    remainingMinutes,
+    expiresAtMs,
+    reason,
+  };
+}
+
+export function computeAccountRiskMetrics(params: {
+  balance: number;
+  equity: number;
+  realizedPnlToday: number;
+  floatingPnl: number;
+  previousDailyStartEquity?: number;
+  previousHighWaterEquity?: number;
+  baselineSource: string;
+}): {
+  dailyStartEquity: number;
+  highWaterEquity: number;
+  realizedPnlToday: number;
+  floatingPnl: number;
+  dailyPnl: number;
+  dailyPnlPct: number;
+  drawdownPct: number;
+  baselineSource: string;
+} {
+  const balance = Number.isFinite(params.balance) ? params.balance : 0;
+  const equity = Number.isFinite(params.equity) ? params.equity : 0;
+  const realizedPnlToday = Number.isFinite(params.realizedPnlToday)
+    ? Number(params.realizedPnlToday.toFixed(2))
+    : 0;
+  const floatingPnl = Number.isFinite(params.floatingPnl)
+    ? Number(params.floatingPnl.toFixed(2))
+    : Number((equity - balance).toFixed(2));
+
+  // Derive start-of-day baseline strictly from THIS account's own balance minus today's realized P/L
+  // (never from an unrelated sandbox balance), preserving any already-established intraday baseline
+  // so genuine intraday losses are never wiped out.
+  const derivedDayStart = Number((balance - realizedPnlToday).toFixed(2));
+  const dailyStartEquity =
+    params.previousDailyStartEquity !== undefined && params.previousDailyStartEquity > 0
+      ? Number(params.previousDailyStartEquity.toFixed(2))
+      : derivedDayStart > 0
+        ? derivedDayStart
+        : Number(Math.max(balance, equity, 0).toFixed(2));
+
+  const highWaterEquity = Number(
+    Math.max(
+      params.previousHighWaterEquity ?? 0,
+      dailyStartEquity,
+      balance,
+      equity,
+      0
+    ).toFixed(2)
+  );
+
+  const dailyPnl = Number((equity - dailyStartEquity).toFixed(2));
+  const dailyPnlPct =
+    dailyStartEquity > 0 ? Number(((dailyPnl / dailyStartEquity) * 100).toFixed(2)) : 0;
+  const drawdownPct =
+    highWaterEquity > 0
+      ? Number((Math.max(0, (highWaterEquity - equity) / highWaterEquity) * 100).toFixed(2))
+      : 0;
+
+  return {
+    dailyStartEquity,
+    highWaterEquity,
+    realizedPnlToday,
+    floatingPnl,
+    dailyPnl,
+    dailyPnlPct,
+    drawdownPct,
+    baselineSource: params.baselineSource,
+  };
 }
 
 export function roundVolumeToStep(rawLots: number, spec: ExnessSymbolSpec): number {
@@ -67,6 +250,7 @@ export function evaluateRiskAndSize(params: {
   openPositions: OpenPosition[];
   recentExecutions: DuplicateTrackerEntry[];
   risk: RiskConfig;
+  strategySignature?: string;
   nowMs?: number;
 }): RiskEvaluation {
   const {
@@ -82,6 +266,7 @@ export function evaluateRiskAndSize(params: {
     risk,
   } = params;
   const nowMs = params.nowMs ?? Date.now();
+  const strategySignature = params.strategySignature ?? `ExnessConfluenceV1:${signalEval.timeframe}:${signalEval.contextTimeframe}`;
   const checks: ConfluenceRuleResult[] = [];
 
   // 1. Emergency Stop Check
@@ -133,8 +318,9 @@ export function evaluateRiskAndSize(params: {
     detail: 'Circuit breaker halts new risk once daily loss or peak-to-trough drawdown cap is breached.',
   });
 
-  // 5. Stale Price Check
-  const tickAgeMs = Math.max(0, nowMs - spec.tickTimestampMs);
+  // 5. Stale Price Check (uses bridgeFetchedAtMs when broker tickTimestampMs uses broker server clock)
+  const quoteAnchorMs = spec.bridgeFetchedAtMs ?? spec.tickTimestampMs;
+  const tickAgeMs = Math.max(0, nowMs - quoteAnchorMs);
   checks.push({
     id: 'STALE_PRICE_CHECK',
     label: 'Tick Freshness (Stale-Price Guard)',
@@ -157,29 +343,37 @@ export function evaluateRiskAndSize(params: {
     detail: 'Protects against rollover spread spikes and disabled/close-only sessions.',
   });
 
-  // 7. Duplicate-Order Prevention
+  // 7. Duplicate-Order & Cooldown Prevention (strictly scoped by symbol + direction + strategySignature)
   const sameSymbolOpen = openPositions.some(
     (p) => p.symbol === spec.symbol && (signalEval.signal === 'NONE' || p.direction === signalEval.signal)
   );
-  const cooldownMs = risk.duplicateCooldownMinutes * 60 * 1000;
-  const recentSameBarOrCooldown = recentExecutions.some(
-    (ex) =>
-      ex.symbol === spec.symbol &&
-      (ex.closedBarTime === signalEval.snapshot.closedBarTime ||
-        (ex.direction === signalEval.signal && nowMs - ex.executedAtMs < cooldownMs))
-  );
+  const cooldownStatus = evaluateCooldownStatus({
+    symbol: spec.symbol,
+    direction: signalEval.signal,
+    timeframe: signalEval.timeframe,
+    strategySignature,
+    closedBarTime: signalEval.snapshot.closedBarTime,
+    duplicateCooldownMinutes: risk.duplicateCooldownMinutes,
+    recentExecutions,
+    nowMs,
+  });
+
   checks.push({
     id: 'DUPLICATE_PREVENTION',
     label: 'Duplicate-Order & Cooldown Prevention',
     category: 'RISK',
-    passed: !sameSymbolOpen && !recentSameBarOrCooldown,
-    required: 'No open position or same-candle / cooldown lock',
+    passed: !sameSymbolOpen && !cooldownStatus.active,
+    required: `No open ${spec.symbol} ${signalEval.signal} or ${risk.duplicateCooldownMinutes}m cooldown`,
     actual: sameSymbolOpen
-      ? 'Open position exists'
-      : recentSameBarOrCooldown
-        ? 'Candle/cooldown locked'
+      ? `Open ${spec.symbol} ${signalEval.signal} position exists`
+      : cooldownStatus.active
+        ? cooldownStatus.sameBarLocked && cooldownStatus.remainingMs > 0
+          ? `Same-bar lock + ${formatRemainingDuration(cooldownStatus.remainingMs)} cooldown remaining`
+          : cooldownStatus.sameBarLocked
+            ? `Same closed bar locked (${signalEval.snapshot.closedBarTime})`
+            : `Cooldown active: ${formatRemainingDuration(cooldownStatus.remainingMs)} remaining`
         : 'Clear',
-    detail: 'Ensures one execution per confirmed candle setup and enforces symbol cooldown.',
+    detail: cooldownStatus.reason,
   });
 
   // 8. Concurrent Positions & Currency Exposure
@@ -255,5 +449,6 @@ export function evaluateRiskAndSize(params: {
     estimatedMargin,
     checks,
     rejectionReason: failed ? `${failed.label}: ${failed.actual}` : null,
+    cooldownStatus,
   };
 }
