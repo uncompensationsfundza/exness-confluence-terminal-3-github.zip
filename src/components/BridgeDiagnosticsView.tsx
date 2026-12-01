@@ -113,7 +113,7 @@ export const BridgeDiagnosticsView: React.FC<BridgeDiagnosticsViewProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <a
                 href="/api/project/github-bundle"
-                download="exness-confluence-terminal-3-github.zip"
+                download="exness-confluence-terminal-github.zip"
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />

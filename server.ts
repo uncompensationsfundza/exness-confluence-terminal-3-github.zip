@@ -1840,6 +1840,7 @@ async function startServer() {
       'installer/mt5_bridge.spec',
       'installer/exness_terminal.iss',
       'installer/build_windows_installer.ps1',
+      'installer/verify_windows_mt5.ps1',
       '.github/workflows/main.yml',
       'README_WINDOWS_BUILD.md',
     ];
@@ -1882,6 +1883,7 @@ async function startServer() {
       'installer/build_windows_installer.ps1',
       'installer/exness_terminal.iss',
       'installer/mt5_bridge.spec',
+      'installer/verify_windows_mt5.ps1',
       'metadata.json',
       'package.json',
       'server.ts',
@@ -1919,7 +1921,7 @@ async function startServer() {
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader(
       'Content-Disposition',
-      'attachment; filename="exness-confluence-terminal-3-github.zip"'
+      'attachment; filename="exness-confluence-terminal-github.zip"'
     );
     res.send(buffer);
   });
