@@ -1,0 +1,61 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Python virtual environments & caches
+.venv/
+.venv-build/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Build outputs & installer artifacts
+dist/
+dist-server/
+dist-bridge/
+dist-runtime/
+dist-electron/
+release/
+build/
+coverage/
+*.spec.bak
+
+# Environment files & secrets (never commit real keys or credentials)
+.env
+.env.*
+!.env.example
+
+# Bridge tokens, cryptographic keys, certificates & MT5 credentials
+*.key
+*.pem
+*.crt
+*.cer
+*.pfx
+*.p12
+*.jks
+bridge_token.key
+mt5_credentials*
+secrets.json
+
+# Logs, local databases & runtime data
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.sqlite
+*.sqlite3
+*.db
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

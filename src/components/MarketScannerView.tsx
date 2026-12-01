@@ -1,0 +1,466 @@
+import React, { useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Cpu,
+  Play,
+  RefreshCw,
+  Search,
+  Sparkles,
+  XCircle,
+} from 'lucide-react';
+import {
+  AiAdvisoryResult,
+  Candle,
+  ExnessSymbolSpec,
+  MarketCategory,
+  SignalEvaluation,
+} from '../types/trading';
+import { ConfluenceChart } from './ConfluenceChart';
+
+export interface ScannedMarketItem {
+  spec: ExnessSymbolSpec;
+  evaluation: SignalEvaluation;
+  recentCandles: Candle[];
+}
+
+interface MarketScannerViewProps {
+  markets: ScannedMarketItem[];
+  loading: boolean;
+  dataSource: string;
+  aiEnabledInStrategy: boolean;
+  onRefreshScan: () => Promise<void>;
+  onExecuteSymbol: (symbol: string) => Promise<{ executed: boolean; message: string }>;
+  onRequestAiReview: (symbol: string) => Promise<AiAdvisoryResult>;
+}
+
+const CATEGORIES: ('ALL' | MarketCategory)[] = [
+  'ALL',
+  'FOREX',
+  'METALS',
+  'CRYPTO',
+  'ENERGIES',
+  'INDICES',
+];
+
+export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
+  markets,
+  loading,
+  dataSource,
+  aiEnabledInStrategy,
+  onRefreshScan,
+  onExecuteSymbol,
+  onRequestAiReview,
+}) => {
+  const [category, setCategory] = useState<'ALL' | MarketCategory>('ALL');
+  const [search, setSearch] = useState('');
+  const [onlySignals, setOnlySignals] = useState(false);
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('EURUSDm');
+  const [executing, setExecuting] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [actionFeedback, setActionFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const [aiResults, setAiResults] = useState<Record<string, AiAdvisoryResult>>({});
+
+  const filtered = useMemo(() => {
+    return markets.filter((m) => {
+      if (category !== 'ALL' && m.spec.category !== category) return false;
+      if (onlySignals && m.evaluation.signal === 'NONE') return false;
+      if (search.trim()) {
+        const q = search.trim().toLowerCase();
+        if (
+          !m.spec.symbol.toLowerCase().includes(q) &&
+          !m.spec.description.toLowerCase().includes(q)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [markets, category, onlySignals, search]);
+
+  const selectedItem =
+    filtered.find((m) => m.spec.symbol === selectedSymbol) ??
+    markets.find((m) => m.spec.symbol === selectedSymbol) ??
+    filtered[0] ??
+    markets[0];
+
+  const handleExecute = async (symbol: string) => {
+    setExecuting(true);
+    setActionFeedback(null);
+    try {
+      const res = await onExecuteSymbol(symbol);
+      setActionFeedback({ ok: res.executed, text: res.message });
+    } finally {
+      setExecuting(false);
+    }
+  };
+
+  const handleAiReview = async (symbol: string) => {
+    setAiLoading(true);
+    try {
+      const result = await onRequestAiReview(symbol);
+      setAiResults((prev) => ({ ...prev, [symbol]: result }));
+    } catch (err) {
+      setAiResults((prev) => ({
+        ...prev,
+        [symbol]: {
+          enabled: true,
+          verdict: 'ERROR',
+          rationale: err instanceof Error ? err.message : 'AI review failed.',
+        },
+      }));
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
+  const currentAi = selectedItem ? aiResults[selectedItem.spec.symbol] : undefined;
+
+  return (
+    <div className="space-y-4">
+      {/* Scanner Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] px-4 py-3">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-[#0B0F17] rounded-md">
+          {CATEGORIES.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setCategory(cat)}
+              className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                category === cat
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+              }`}
+            >
+              {cat}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter symbol..."
+              className="pl-8 pr-3 py-1.5 text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] focus:outline-none focus:ring-1 focus:ring-blue-500 w-44"
+            />
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={onlySignals}
+              onChange={(e) => setOnlySignals(e.target.checked)}
+              className="rounded border-slate-400"
+            />
+            Ready Setups Only
+          </label>
+
+          <button
+            type="button"
+            onClick={onRefreshScan}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Rescan Universe
+          </button>
+        </div>
+      </div>
+
+      {/* Main Two-Column Workstation Grid */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+        {/* Left: Exness Market Scanner Table */}
+        <div className="xl:col-span-5 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] overflow-hidden">
+          <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs">
+            <span className="font-semibold text-slate-900 dark:text-slate-100">
+              Exness Markets ({filtered.length})
+            </span>
+            <span className="font-mono text-slate-500">
+              {dataSource === 'MT5_LOCAL_BRIDGE' ? 'Live MT5 Feed' : 'Historical Sandbox Feed'}
+            </span>
+          </div>
+
+          <div className="overflow-x-auto max-h-[680px] overflow-y-auto">
+            <table className="w-full text-xs border-collapse">
+              <thead className="sticky top-0 bg-slate-50 dark:bg-[#0E1420] border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                <tr>
+                  <th className="text-left font-medium px-3 py-2">Symbol</th>
+                  <th className="text-right font-medium px-2 py-2">Bid / Ask</th>
+                  <th className="text-right font-medium px-2 py-2">Spr</th>
+                  <th className="text-right font-medium px-2 py-2">ADR%</th>
+                  <th className="text-right font-medium px-2 py-2">Score</th>
+                  <th className="text-right font-medium px-3 py-2">Signal</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                {filtered.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
+                      No Exness markets match the active filter.
+                    </td>
+                  </tr>
+                ) : (
+                  filtered.map(({ spec, evaluation }) => {
+                    const isSelected = selectedItem?.spec.symbol === spec.symbol;
+                    return (
+                      <tr
+                        key={spec.symbol}
+                        onClick={() => {
+                          setSelectedSymbol(spec.symbol);
+                          setActionFeedback(null);
+                        }}
+                        className={`cursor-pointer transition-colors h-10 ${
+                          isSelected
+                            ? 'bg-blue-50/70 dark:bg-blue-950/30'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <td className="px-3 py-2">
+                          <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                            {spec.symbol}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {spec.category} · {evaluation.snapshot.htfBias}
+                          </div>
+                        </td>
+                        <td className="px-2 py-2 text-right font-mono tabular-nums">
+                          <div className="text-slate-900 dark:text-slate-100">
+                            {spec.bid.toFixed(spec.digits)}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {spec.ask.toFixed(spec.digits)}
+                          </div>
+                        </td>
+                        <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                          {spec.spreadPoints}
+                        </td>
+                        <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+                          {evaluation.snapshot.adrConsumedPct.toFixed(0)}%
+                        </td>
+                        <td className="px-2 py-2 text-right font-mono tabular-nums">
+                          {evaluation.passedCount}/{evaluation.totalRules}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono font-semibold">
+                          {evaluation.signal === 'BUY' ? (
+                            <span className="text-emerald-600 dark:text-emerald-400">BUY</span>
+                          ) : evaluation.signal === 'SELL' ? (
+                            <span className="text-red-600 dark:text-red-400">SELL</span>
+                          ) : (
+                            <span className="text-slate-400">WAIT</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Right: Selected Market Confluence & Execution Breakdown */}
+        <div className="xl:col-span-7 space-y-4">
+          {selectedItem ? (
+            <>
+              {/* Header Strip */}
+              <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-3">
+                      <h2 className="text-lg font-semibold font-mono text-slate-900 dark:text-slate-100">
+                        {selectedItem.spec.symbol}
+                      </h2>
+                      <span className="text-xs text-slate-500">
+                        {selectedItem.spec.description} · {selectedItem.spec.category}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-500 font-mono mt-1 tabular-nums">
+                      Min Lot {selectedItem.spec.volumeMin} · Step {selectedItem.spec.volumeStep} ·
+                      Stops Level {selectedItem.spec.stopsLevel} pts · Spread{' '}
+                      {selectedItem.spec.spreadPoints} pts
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleAiReview(selectedItem.spec.symbol)}
+                      disabled={aiLoading}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-blue-500" />
+                      {aiLoading ? 'Reviewing...' : 'AI Second Opinion'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleExecute(selectedItem.spec.symbol)}
+                      disabled={executing || selectedItem.evaluation.signal === 'NONE'}
+                      className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md text-white whitespace-nowrap transition-colors ${
+                        selectedItem.evaluation.signal === 'BUY'
+                          ? 'bg-emerald-600 hover:bg-emerald-500'
+                          : selectedItem.evaluation.signal === 'SELL'
+                            ? 'bg-red-600 hover:bg-red-500'
+                            : 'bg-slate-600 opacity-50 cursor-not-allowed'
+                      }`}
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      {executing
+                        ? 'Validating & Routing...'
+                        : selectedItem.evaluation.signal === 'NONE'
+                          ? 'No Valid Signal'
+                          : `Execute ${selectedItem.evaluation.signal}`}
+                    </button>
+                  </div>
+                </div>
+
+                {actionFeedback && (
+                  <div
+                    className={`mt-3 px-3 py-2 rounded-md border text-xs ${
+                      actionFeedback.ok
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
+                        : 'border-red-500/40 bg-red-500/10 text-red-400'
+                    }`}
+                  >
+                    {actionFeedback.text}
+                  </div>
+                )}
+
+                {currentAi && (
+                  <div className="mt-3 p-3 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F17] text-xs space-y-1">
+                    <div className="flex items-center justify-between font-mono">
+                      <span className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                        <Cpu className="w-3.5 h-3.5 text-blue-500" />
+                        Optional External AI Advisory ({currentAi.model || 'Gemini'}) — Cannot
+                        Override Risk Controls
+                      </span>
+                      <span
+                        className={
+                          currentAi.verdict === 'CONFIRM'
+                            ? 'text-emerald-500 font-semibold'
+                            : currentAi.verdict === 'VETO'
+                              ? 'text-amber-500 font-semibold'
+                              : 'text-red-500 font-semibold'
+                        }
+                      >
+                        {currentAi.verdict}
+                        {currentAi.confidence !== undefined
+                          ? ` (${(currentAi.confidence * 100).toFixed(0)}%)`
+                          : ''}
+                      </span>
+                    </div>
+                    <p className="text-slate-600 dark:text-slate-400">{currentAi.rationale}</p>
+                  </div>
+                )}
+              </div>
+
+              {/* Candlestick & Indicator Overlay Chart */}
+              <ConfluenceChart
+                spec={selectedItem.spec}
+                candles={selectedItem.recentCandles}
+                evaluation={selectedItem.evaluation}
+              />
+
+              {/* Explicit Entry / Invalidation / Exit Plan */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] p-3">
+                  <div className="text-[11px] text-slate-500 mb-1">Entry &amp; Risk Geometry</div>
+                  <div className="font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                    {selectedItem.evaluation.entryPrice !== null
+                      ? `${selectedItem.evaluation.signal} @ ${selectedItem.evaluation.entryPrice.toFixed(selectedItem.spec.digits)}`
+                      : 'Waiting for Setup'}
+                  </div>
+                  <div className="text-xs text-slate-500 font-mono mt-1 tabular-nums">
+                    SL{' '}
+                    {selectedItem.evaluation.stopLoss !== null
+                      ? selectedItem.evaluation.stopLoss.toFixed(selectedItem.spec.digits)
+                      : '—'}{' '}
+                    · TP{' '}
+                    {selectedItem.evaluation.takeProfit !== null
+                      ? selectedItem.evaluation.takeProfit.toFixed(selectedItem.spec.digits)
+                      : '—'}
+                  </div>
+                </div>
+
+                <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] p-3">
+                  <div className="text-[11px] text-slate-500 mb-1">Invalidation Rule</div>
+                  <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                    {selectedItem.evaluation.invalidationSummary}
+                  </p>
+                </div>
+
+                <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] p-3">
+                  <div className="text-[11px] text-slate-500 mb-1">Autonomous Exit Plan</div>
+                  <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                    {selectedItem.evaluation.exitPlanSummary}
+                  </p>
+                  <div className="text-[11px] text-slate-500 font-mono mt-1">
+                    AI Gate: {aiEnabledInStrategy ? 'Enabled (Advisory)' : 'Off (Pure Deterministic)'}
+                  </div>
+                </div>
+              </div>
+
+              {/* Transparent 9-Rule Confluence Matrix */}
+              <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] overflow-hidden">
+                <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs">
+                  <span className="font-semibold">
+                    Deterministic Confluence Rules ({selectedItem.evaluation.passedCount}/
+                    {selectedItem.evaluation.totalRules} Passed)
+                  </span>
+                  <span className="font-mono text-slate-500">
+                    Closed-Candle Evaluation · {selectedItem.evaluation.timeframe} /{' '}
+                    {selectedItem.evaluation.contextTimeframe}
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                  {selectedItem.evaluation.rules.map((rule) => (
+                    <div
+                      key={rule.id}
+                      className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        {rule.passed ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                        ) : (
+                          <XCircle className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                        )}
+                        <div>
+                          <div className="font-medium text-slate-900 dark:text-slate-100">
+                            {rule.label}
+                          </div>
+                          <div className="text-[11px] text-slate-500">{rule.detail}</div>
+                        </div>
+                      </div>
+                      <div className="text-right font-mono tabular-nums">
+                        <div
+                          className={
+                            rule.passed
+                              ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }
+                        >
+                          {rule.actual}
+                        </div>
+                        <div className="text-[11px] text-slate-500">Req: {rule.required}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="border border-slate-200 dark:border-slate-800 rounded-lg p-12 text-center text-sm text-slate-500">
+              Select a symbol from the Exness Market Scanner to inspect confluence rules.
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,369 @@
+export type AccountMode = 'DEMO' | 'REAL';
+export type Timeframe = 'M5' | 'M15' | 'M30' | 'H1' | 'H4' | 'D1';
+export type TradeDirection = 'BUY' | 'SELL';
+export type MarketCategory = 'FOREX' | 'METALS' | 'CRYPTO' | 'ENERGIES' | 'INDICES';
+
+export interface Candle {
+  time: number; // Unix timestamp in seconds (open time of bar)
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  tickVolume: number;
+  spreadPoints?: number;
+  isClosed: boolean;
+}
+
+export interface ExnessSymbolSpec {
+  symbol: string;
+  description: string;
+  category: MarketCategory;
+  digits: number;
+  point: number;
+  tickSize: number;
+  tickValue: number; // Value in account currency per 1 lot per tickSize move
+  contractSize: number;
+  volumeMin: number;
+  volumeMax: number;
+  volumeStep: number;
+  stopsLevel: number; // Minimum distance in points from market price for SL/TP
+  freezeLevel: number;
+  spreadPoints: number;
+  bid: number;
+  ask: number;
+  tickTimestampMs: number;
+  tradeMode: 'FULL' | 'CLOSEONLY' | 'DISABLED';
+  marginInitial: number; // Margin per 1.00 lot in account currency
+  baseCurrency: string;
+  quoteCurrency: string;
+}
+
+export interface StrategyConfig {
+  executionTimeframe: Timeframe;
+  contextTimeframe: Timeframe;
+  emaFastPeriod: number;
+  emaSlowPeriod: number;
+  emaMacroPeriod: number;
+  smaConfirmPeriod: number;
+  requireEmaSlope: boolean;
+  bodyMomentumLookback: number;
+  bodyMomentumThreshold: number; // Net bullish vs bearish body ratio (-1..1), e.g., 0.15
+  engulfingVolumeLookback: number; // Must strictly exceed each of prior N closed bars (default 5)
+  strictBodyEngulfing: boolean;
+  pivotSource: 'HOURLY_PRIOR_BAR' | 'DAILY_CLASSIC';
+  minPivotRoomR: number;
+  adrPeriod: number;
+  maxAdrConsumedPct: number;
+  requireDailyRangePositionFilter: boolean;
+  atrPeriod: number;
+  slAtrBufferMultiplier: number;
+  targetRiskReward: number;
+  enableBreakEven: boolean;
+  breakEvenTriggerR: number;
+  breakEvenOffsetR: number;
+  enableTrailingStop: boolean;
+  trailingStartR: number;
+  trailingStepR: number;
+  enableAiConfirmation: boolean;
+  aiConfidenceMin: number;
+}
+
+export interface RiskConfig {
+  riskPerTradePct: number; // Default 1.0%
+  maxConcurrentPositions: number;
+  maxTotalOpenRiskPct: number;
+  maxExposurePerCurrency: number;
+  maxSpreadPoints: number;
+  maxSlippagePoints: number;
+  maxTickAgeMs: number;
+  dailyLossLimitPct: number;
+  maxDrawdownPct: number;
+  duplicateCooldownMinutes: number;
+  pauseOnConnectionLoss: boolean;
+}
+
+export interface PivotLevels {
+  pp: number;
+  r1: number;
+  r2: number;
+  r3: number;
+  s1: number;
+  s2: number;
+  s3: number;
+  sourceHigh: number;
+  sourceLow: number;
+  sourceClose: number;
+  sourceTime: number;
+}
+
+export interface DailyRangeBox {
+  dayStart: number;
+  open: number;
+  high: number;
+  low: number;
+  mid: number;
+  range: number;
+  positionPct: number; // 0 = dayLow, 100 = dayHigh
+  prevDayHigh: number;
+  prevDayLow: number;
+  prevDayMid: number;
+}
+
+export interface BodyMomentumStats {
+  lookback: number;
+  bullBodySum: number;
+  bearBodySum: number;
+  totalBodySum: number;
+  bullSharePct: number;
+  netRatio: number; // (bull - bear) / total in [-1, 1]
+  dominantSide: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+}
+
+export interface EngulfingDetection {
+  type: 'BULLISH_ENGULFING' | 'BEARISH_ENGULFING' | 'NONE';
+  candleTime: number;
+  candleVolume: number;
+  priorFiveVolumes: number[];
+  maxPriorFiveVolume: number;
+  volumeExceedsAllFive: boolean;
+  bodyEngulfed: boolean;
+  barHigh: number;
+  barLow: number;
+  barOpen: number;
+  barClose: number;
+}
+
+export interface ConfluenceRuleResult {
+  id: string;
+  label: string;
+  category: 'TREND' | 'PATTERN' | 'MOMENTUM' | 'STRUCTURE' | 'RISK';
+  passed: boolean;
+  required: string;
+  actual: string;
+  detail: string;
+}
+
+export interface IndicatorSnapshot {
+  closedBarTime: number;
+  closedBarClose: number;
+  emaFast: number;
+  emaFastPrev: number;
+  emaSlow: number;
+  emaSlowPrev: number;
+  emaMacro: number;
+  smaConfirm: number;
+  atr: number;
+  htfEmaFast: number;
+  htfEmaSlow: number;
+  htfSmaConfirm: number;
+  htfBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  hourlyPivots: PivotLevels;
+  dailyPivots: PivotLevels;
+  dailyRangeBox: DailyRangeBox;
+  adr: number;
+  adrConsumedPct: number;
+  bodyMomentum: BodyMomentumStats;
+  engulfing: EngulfingDetection;
+}
+
+export interface SignalEvaluation {
+  symbol: string;
+  timeframe: Timeframe;
+  contextTimeframe: Timeframe;
+  evaluatedAtMs: number;
+  signal: TradeDirection | 'NONE';
+  passedCount: number;
+  totalRules: number;
+  rules: ConfluenceRuleResult[];
+  entryPrice: number | null;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  stopDistancePoints: number | null;
+  invalidationSummary: string;
+  exitPlanSummary: string;
+  snapshot: IndicatorSnapshot;
+}
+
+export interface RiskEvaluation {
+  approved: boolean;
+  lotSize: number;
+  riskAmountCurrency: number;
+  estimatedMargin: number;
+  checks: ConfluenceRuleResult[];
+  rejectionReason: string | null;
+}
+
+export interface AiAdvisoryResult {
+  enabled: boolean;
+  verdict: 'CONFIRM' | 'VETO' | 'SKIPPED' | 'ERROR';
+  confidence?: number;
+  rationale: string;
+  model?: string;
+  latencyMs?: number;
+}
+
+export interface AuditTrailEntry {
+  id: string;
+  timestamp: number;
+  symbol: string;
+  timeframe: Timeframe;
+  accountMode: AccountMode;
+  direction: TradeDirection | 'NONE';
+  decision:
+    | 'EXECUTED'
+    | 'SIGNAL_READY'
+    | 'REJECTED_STRATEGY'
+    | 'REJECTED_RISK'
+    | 'REJECTED_AI_VETO'
+    | 'BLOCKED_MODE_MISMATCH'
+    | 'EMERGENCY_STOP';
+  summary: string;
+  lotSize?: number;
+  entryPrice?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  rules: ConfluenceRuleResult[];
+  riskChecks: ConfluenceRuleResult[];
+  aiAdvisory?: AiAdvisoryResult;
+  executionTicket?: string;
+}
+
+export interface AccountInfo {
+  login: number;
+  server: string;
+  name: string;
+  currency: string;
+  leverage: number;
+  balance: number;
+  equity: number;
+  margin: number;
+  freeMargin: number;
+  marginLevel: number;
+  tradeMode: AccountMode;
+  dailyStartEquity: number;
+  highWaterEquity: number;
+  dailyPnl: number;
+  dailyPnlPct: number;
+  drawdownPct: number;
+}
+
+export interface OpenPosition {
+  ticket: string;
+  symbol: string;
+  direction: TradeDirection;
+  volume: number;
+  openPrice: number;
+  currentPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  initialStopLoss: number;
+  openTime: number;
+  profit: number;
+  swap: number;
+  commission: number;
+  magic: number;
+  comment: string;
+  breakEvenApplied: boolean;
+  trailingStopActive: boolean;
+  currentR: number;
+  accountMode: AccountMode;
+}
+
+export interface PendingOrder {
+  ticket: string;
+  symbol: string;
+  type: 'BUY_LIMIT' | 'SELL_LIMIT' | 'BUY_STOP' | 'SELL_STOP';
+  volume: number;
+  priceOpen: number;
+  stopLoss: number;
+  takeProfit: number;
+  setupTime: number;
+  comment: string;
+  accountMode: AccountMode;
+}
+
+export interface ClosedTrade {
+  ticket: string;
+  symbol: string;
+  direction: TradeDirection;
+  volume: number;
+  openPrice: number;
+  closePrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  openTime: number;
+  closeTime: number;
+  profit: number;
+  swap: number;
+  commission: number;
+  rMultiple: number;
+  closeReason: 'TP' | 'SL' | 'TRAILING_SL' | 'BREAK_EVEN_SL' | 'INVALIDATION' | 'MANUAL' | 'EMERGENCY_FLATTEN';
+  accountMode: AccountMode;
+}
+
+export interface BridgeDiagnostics {
+  status: 'CONNECTED' | 'DISCONNECTED' | 'AUTH_ERROR' | 'TERMINAL_NOT_FOUND';
+  bridgeUrl: string;
+  dataSource: 'MT5_LOCAL_BRIDGE' | 'HISTORICAL_SANDBOX_FEED';
+  terminalConnected: boolean;
+  terminalPath: string | null;
+  terminalBuild: number | null;
+  lastHeartbeatMs: number | null;
+  roundTripMs: number | null;
+  mt5TradeAllowed: boolean;
+  algoTradingEnabledInMt5: boolean;
+  lastError: string | null;
+}
+
+export interface BacktestConfig {
+  symbol: string;
+  timeframe: Timeframe;
+  barsCount: number;
+  initialBalance: number;
+  spreadPoints: number;
+  slippagePoints: number;
+  commissionPerLot: number;
+  useCustomCsv: boolean;
+}
+
+export interface BacktestTrade {
+  id: number;
+  direction: TradeDirection;
+  entryTime: number;
+  exitTime: number;
+  entryPrice: number;
+  exitPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  lotSize: number;
+  pnlCurrency: number;
+  pnlPct: number;
+  rMultiple: number;
+  exitReason: 'TP' | 'SL' | 'TRAILING_SL' | 'BREAK_EVEN_SL' | 'INVALIDATION' | 'END_OF_DATA';
+  balanceAfter: number;
+}
+
+export interface BacktestResult {
+  symbol: string;
+  timeframe: Timeframe;
+  dataSourceLabel: string;
+  barsEvaluated: number;
+  startTime: number;
+  endTime: number;
+  initialBalance: number;
+  finalBalance: number;
+  netProfitCurrency: number;
+  netReturnPct: number;
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  winRatePct: number;
+  profitFactor: number;
+  expectancyCurrency: number;
+  averageR: number;
+  maxDrawdownPct: number;
+  sharpeProxy: number;
+  equityCurve: { time: number; equity: number; drawdownPct: number }[];
+  trades: BacktestTrade[];
+  disclaimer: string;
+}

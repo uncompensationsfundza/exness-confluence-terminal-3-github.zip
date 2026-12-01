@@ -1,0 +1,98 @@
+name: Build Windows x64 Standalone Installer
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-installer:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 (x64)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Python 3.11 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: 'x64'
+
+      - name: Install Inno Setup 6
+        shell: powershell
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC.exe not found after choco install" }
+          Write-Host "Verified Inno Setup compiler at $iscc"
+
+      - name: Build Standalone Windows x64 Installer
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File installer\build_windows_installer.ps1
+
+      - name: Verify Bundled Runtimes & Smoke-Test Standalone Server
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $required = @(
+            "release\ExnessConfluenceTerminal-Setup-1.0.0.exe",
+            "dist-bridge\mt5_bridge.exe",
+            "dist-runtime\node.exe",
+            "dist-server\server.cjs",
+            "dist-server\dist\index.html",
+            "dist-electron\ExnessConfluenceTerminal-win32-x64\ExnessConfluenceTerminal.exe"
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path $path)) {
+              throw "Missing expected build artifact: $path"
+            }
+          }
+
+          # Smoke-test bundled node.exe + server.cjs inside dist-server
+          $env:NODE_ENV = "production"
+          $proc = Start-Process -FilePath "dist-runtime\node.exe" `
+            -ArgumentList "server.cjs" `
+            -WorkingDirectory "dist-server" `
+            -PassThru -WindowStyle Hidden
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 20; $i++) {
+              Start-Sleep -Milliseconds 500
+              try {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:3000/api/health" -UseBasicParsing
+                if ($resp.StatusCode -eq 200) { $ok = $true; break }
+              } catch {}
+            }
+            if (-not $ok) { throw "Bundled node.exe server.cjs failed health check" }
+            Write-Host "Bundled server.cjs smoke test passed."
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExnessConfluenceTerminal-Setup-1.0.0-win64
+          path: release/ExnessConfluenceTerminal-Setup-1.0.0.exe
+          if-no-files-found: error
+
+      - name: Attach Installer to GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/ExnessConfluenceTerminal-Setup-1.0.0.exe

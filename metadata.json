@@ -1,0 +1,6 @@
+{
+  "name": "Exness Confluence Terminal",
+  "description": "Independent Windows desktop trading workstation and local MT5 execution bridge for Exness MetaTrader 5 featuring deterministic multi-timeframe confluence, autonomous risk management, decision audit trail, and historical backtesting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
