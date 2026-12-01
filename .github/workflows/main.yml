@@ -63,6 +63,17 @@ jobs:
             }
           }
 
+          # Verify packaged mt5_bridge.exe frozen imports (numpy, numpy._core.multiarray, MetaTrader5, fastapi) and /health
+          $smokeFile = Join-Path $env:TEMP "ci_mt5_bridge_smoke.json"
+          if (Test-Path $smokeFile) { Remove-Item -Force $smokeFile }
+          $p = Start-Process -FilePath (Resolve-Path "dist-bridge\mt5_bridge.exe").Path `
+            -ArgumentList "--self-test", "--self-test-out", $smokeFile `
+            -Wait -PassThru -WindowStyle Hidden
+          if ($p.ExitCode -ne 0 -or -not (Test-Path $smokeFile)) {
+            throw "Packaged mt5_bridge.exe --self-test failed (exit $($p.ExitCode))"
+          }
+          Get-Content $smokeFile
+
           # Smoke-test bundled node.exe + server.cjs inside dist-server
           $env:NODE_ENV = "production"
           $proc = Start-Process -FilePath "dist-runtime\node.exe" `

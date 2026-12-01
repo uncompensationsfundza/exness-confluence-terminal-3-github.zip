@@ -12,7 +12,7 @@ function Assert-LastExit {
 }
 
 Write-Host "0/6 Cleaning previous installer artifacts..."
-foreach ($dir in @("dist", "dist-server", "dist-bridge", "dist-runtime", "dist-electron", "release", ".venv-build")) {
+foreach ($dir in @("build", "dist", "dist-server", "dist-bridge", "dist-runtime", "dist-electron", "release", ".venv-build")) {
     if (Test-Path $dir) {
         Remove-Item -Recurse -Force $dir
     }
@@ -41,17 +41,100 @@ if (Test-Path "README_WINDOWS_BUILD.md") {
     Copy-Item -Force README_WINDOWS_BUILD.md dist-server/README_WINDOWS_BUILD.md
 }
 
-Write-Host "2/6 Building standalone mt5_bridge.exe with PyInstaller..."
+Write-Host "2/6 Building standalone mt5_bridge.exe with PyInstaller (clean 64-bit Python venv)..."
+python -c "import platform, struct; assert struct.calcsize('P') * 8 == 64, f'Expected 64-bit Python, got {platform.architecture()}'; print('Host Python:', platform.python_version(), platform.architecture()[0])"
+Assert-LastExit "64-bit Python check"
+
 python -m venv .venv-build
 Assert-LastExit "python -m venv"
 .\.venv-build\Scripts\python -m pip install --upgrade pip
 Assert-LastExit "pip upgrade"
-.\.venv-build\Scripts\pip install -r bridge/requirements.txt
+.\.venv-build\Scripts\pip install --no-cache-dir -r bridge/requirements.txt
 Assert-LastExit "pip install bridge/requirements.txt"
+
+.\.venv-build\Scripts\python -c "import numpy, numpy._core.multiarray, MetaTrader5, fastapi, uvicorn, pydantic; print('Pinned deps OK:', 'numpy=' + numpy.__version__, 'mt5=' + MetaTrader5.__version__, 'fastapi=' + fastapi.__version__, 'pydantic=' + pydantic.__version__)"
+Assert-LastExit "pre-bundle Python import verification"
+
 .\.venv-build\Scripts\pyinstaller --clean --noconfirm --distpath dist-bridge installer/mt5_bridge.spec
 Assert-LastExit "pyinstaller mt5_bridge.spec"
 if (-not (Test-Path "dist-bridge\mt5_bridge.exe")) {
     throw "PyInstaller failed to produce dist-bridge\mt5_bridge.exe"
+}
+
+Write-Host "2b/6 Smoke-testing packaged mt5_bridge.exe (frozen imports + /health endpoint)..."
+$smokeJson = Join-Path $env:TEMP "mt5_bridge_smoke.json"
+if (Test-Path $smokeJson) { Remove-Item -Force $smokeJson }
+$selfTestProc = Start-Process -FilePath (Resolve-Path "dist-bridge\mt5_bridge.exe").Path `
+    -ArgumentList "--self-test", "--self-test-out", $smokeJson `
+    -Wait -PassThru -WindowStyle Hidden
+if ($selfTestProc.ExitCode -ne 0 -or -not (Test-Path $smokeJson)) {
+    throw "Packaged mt5_bridge.exe --self-test failed (exit code $($selfTestProc.ExitCode))"
+}
+$smokeData = Get-Content -Raw $smokeJson | ConvertFrom-Json
+if (-not $smokeData.ok -or -not $smokeData.frozen) {
+    throw "Packaged mt5_bridge.exe self-test JSON did not confirm frozen runtime success"
+}
+Write-Host ("Packaged frozen imports verified: numpy={0}, MetaTrader5={1}, fastapi={2}" -f $smokeData.numpyVersion, $smokeData.mt5Version, $smokeData.fastapiVersion)
+
+$smokePort = 18765
+$smokeToken = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Maximum 256) })
+$env:MT5_BRIDGE_TOKEN = $smokeToken
+$bridgeProc = Start-Process -FilePath (Resolve-Path "dist-bridge\mt5_bridge.exe").Path `
+    -ArgumentList "--port", "$smokePort" `
+    -PassThru -WindowStyle Hidden
+try {
+    $bridgeReady = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Milliseconds 500
+        if ($bridgeProc.HasExited) {
+            throw "Packaged mt5_bridge.exe exited prematurely with code $($bridgeProc.ExitCode)"
+        }
+        try {
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$smokePort/health?allow_offline=1" `
+                -Headers @{ "X-Bridge-Token" = $smokeToken } `
+                -UseBasicParsing
+            if ($resp.StatusCode -eq 200) {
+                $body = $resp.Content | ConvertFrom-Json
+                Write-Host ("Packaged mt5_bridge.exe /health?allow_offline=1 responded 200: status={0}, numpy={1}, mt5={2}" -f $body.status, $body.numpyVersion, $body.mt5PackageVersion)
+                $bridgeReady = $true
+                break
+            }
+        } catch {}
+    }
+    if (-not $bridgeReady) {
+        throw "Packaged mt5_bridge.exe failed to respond on /health within timeout"
+    }
+
+    # Verify /health rejects missing auth token (401) and responds cleanly with token
+    $authRejected = $false
+    try {
+        Invoke-WebRequest -Uri "http://127.0.0.1:$smokePort/health" -UseBasicParsing | Out-Null
+    } catch {
+        if ($_.Exception.Response.StatusCode.value__ -eq 401) {
+            $authRejected = $true
+        }
+    }
+    if (-not $authRejected) {
+        throw "Expected unauthenticated /health request to return HTTP 401"
+    }
+
+    try {
+        $liveResp = Invoke-WebRequest -Uri "http://127.0.0.1:$smokePort/health" `
+            -Headers @{ "X-Bridge-Token" = $smokeToken } `
+            -UseBasicParsing
+        Write-Host "Packaged mt5_bridge.exe /health responded 200 (MT5 terminal connected)."
+    } catch {
+        $code = $_.Exception.Response.StatusCode.value__
+        if ($code -ne 503) {
+            throw "Unexpected /health status code without MT5 terminal: $code"
+        }
+        Write-Host "Packaged mt5_bridge.exe /health responded HTTP 503 (expected when Exness MT5 desktop is not installed on CI runner)."
+    }
+} finally {
+    if ($bridgeProc -and -not $bridgeProc.HasExited) {
+        Stop-Process -Id $bridgeProc.Id -Force
+    }
+    Remove-Item Env:MT5_BRIDGE_TOKEN -ErrorAction SilentlyContinue
 }
 
 Write-Host "3/6 Bundling portable Node.js x64 runtime..."

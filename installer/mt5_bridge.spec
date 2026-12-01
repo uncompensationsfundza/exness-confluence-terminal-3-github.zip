@@ -1,30 +1,74 @@
 # -*- mode: python ; coding: utf-8 -*-
+import sys
+from PyInstaller.utils.hooks import (
+    collect_all,
+    collect_delvewheel_libs_directory,
+    collect_dynamic_libs,
+    collect_submodules,
+)
+
 block_cipher = None
+
+datas = []
+binaries = []
+hiddenimports = [
+    'numpy',
+    'numpy._core',
+    'numpy._core.multiarray',
+    'numpy._core._multiarray_umath',
+    'numpy._core._dtype_ctypes',
+    'numpy._core._exceptions',
+    'numpy._core._multiarray_tests',
+    'numpy.core',
+    'numpy.core.multiarray',
+    'numpy.core._multiarray_umath',
+    'numpy.linalg',
+    'numpy.linalg._umath_linalg',
+    'numpy.fft',
+    'numpy.random',
+    'MetaTrader5',
+    'MetaTrader5._core',
+    'fastapi',
+    'starlette',
+    'pydantic',
+    'pydantic_core',
+    'anyio',
+    'anyio._backends._asyncio',
+    'uvicorn',
+    'uvicorn.logging',
+    'uvicorn.loops',
+    'uvicorn.loops.auto',
+    'uvicorn.protocols',
+    'uvicorn.protocols.http',
+    'uvicorn.protocols.http.auto',
+    'uvicorn.protocols.http.h11_impl',
+    'uvicorn.lifespan',
+    'uvicorn.lifespan.on',
+]
+
+# Explicitly collect all NumPy submodules, C extensions (.pyd), data files, and Windows delvewheel DLLs
+for pkg in ('numpy', 'MetaTrader5', 'pydantic', 'pydantic_core', 'fastapi', 'starlette', 'uvicorn'):
+    pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
+    datas += pkg_datas
+    binaries += pkg_binaries
+    hiddenimports += pkg_hidden
+
+binaries += collect_dynamic_libs('numpy')
+binaries += collect_dynamic_libs('MetaTrader5')
+hiddenimports += collect_submodules('numpy._core')
+
+if sys.platform == 'win32':
+    datas, binaries = collect_delvewheel_libs_directory('numpy', datas=datas, binaries=binaries)
+
+# Deduplicate while preserving order
+hiddenimports = list(dict.fromkeys(hiddenimports))
 
 a = Analysis(
     ['../bridge/mt5_bridge.py'],
     pathex=[],
-    binaries=[],
-    datas=[],
-    hiddenimports=[
-        'MetaTrader5',
-        'fastapi',
-        'starlette',
-        'pydantic',
-        'pydantic_core',
-        'anyio',
-        'anyio._backends._asyncio',
-        'uvicorn',
-        'uvicorn.logging',
-        'uvicorn.loops',
-        'uvicorn.loops.auto',
-        'uvicorn.protocols',
-        'uvicorn.protocols.http',
-        'uvicorn.protocols.http.auto',
-        'uvicorn.protocols.http.h11_impl',
-        'uvicorn.lifespan',
-        'uvicorn.lifespan.on',
-    ],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

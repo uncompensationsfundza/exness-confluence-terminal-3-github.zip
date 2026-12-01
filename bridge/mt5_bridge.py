@@ -13,13 +13,19 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import json
 import os
 import secrets
 import sys
 import time
 from typing import Dict, List, Literal, Optional
 
+import numpy as np
+import numpy._core
+import numpy._core.multiarray
+import numpy._core._multiarray_umath
 import MetaTrader5 as mt5
+import fastapi
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 import uvicorn
@@ -158,11 +164,44 @@ class SwitchAccountRequest(BaseModel):
 
 
 @app.get("/health", dependencies=[Depends(verify_local_auth)])
-def health():
-    ensure_mt5_initialized()
+def health(allow_offline: bool = Query(default=False)):
+    try:
+        ensure_mt5_initialized()
+    except HTTPException:
+        if not allow_offline:
+            raise
+        return {
+            "status": "BRIDGE_READY_MT5_OFFLINE",
+            "bridgeReady": True,
+            "terminalConnected": False,
+            "terminalPath": "",
+            "terminalBuild": 0,
+            "mt5TradeAllowed": False,
+            "algoTradingEnabledInMt5": False,
+            "accountTradeMode": ARMED_BRIDGE_MODE,
+            "armedBridgeMode": ARMED_BRIDGE_MODE,
+            "numpyVersion": getattr(np, "__version__", "unknown"),
+            "mt5PackageVersion": getattr(mt5, "__version__", "unknown"),
+            "serverTimeMs": int(time.time() * 1000),
+        }
     term = mt5.terminal_info()
     acc = mt5.account_info()
     if term is None or acc is None:
+        if allow_offline:
+            return {
+                "status": "BRIDGE_READY_MT5_OFFLINE",
+                "bridgeReady": True,
+                "terminalConnected": False,
+                "terminalPath": "",
+                "terminalBuild": 0,
+                "mt5TradeAllowed": False,
+                "algoTradingEnabledInMt5": False,
+                "accountTradeMode": ARMED_BRIDGE_MODE,
+                "armedBridgeMode": ARMED_BRIDGE_MODE,
+                "numpyVersion": getattr(np, "__version__", "unknown"),
+                "mt5PackageVersion": getattr(mt5, "__version__", "unknown"),
+                "serverTimeMs": int(time.time() * 1000),
+            }
         raise HTTPException(status_code=503, detail="MT5 terminal or account unavailable")
     return {
         "status": "CONNECTED",
@@ -563,11 +602,59 @@ def print_startup_banner(port: int, token: str) -> None:
     print("=" * 72, flush=True)
 
 
+def run_packaged_self_test(out_path: Optional[str] = None) -> int:
+    import importlib
+
+    required_modules = [
+        "numpy",
+        "numpy._core",
+        "numpy._core.multiarray",
+        "numpy._core._multiarray_umath",
+        "MetaTrader5",
+        "fastapi",
+    ]
+    loaded = {}
+    for mod_name in required_modules:
+        mod = importlib.import_module(mod_name)
+        loaded[mod_name] = getattr(mod, "__file__", "built-in")
+
+    # Exercise NumPy C extension & OpenBLAS runtime DLLs inside frozen executable
+    arr = np.zeros(4, dtype=np.float64)
+    if float(arr.sum()) != 0.0:
+        raise RuntimeError("NumPy runtime array check failed")
+    if not callable(getattr(mt5, "initialize", None)):
+        raise RuntimeError("MetaTrader5.initialize missing")
+
+    report = {
+        "ok": True,
+        "python": sys.version,
+        "executable": sys.executable,
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "numpyVersion": getattr(np, "__version__", "unknown"),
+        "mt5Version": getattr(mt5, "__version__", "unknown"),
+        "fastapiVersion": getattr(fastapi, "__version__", "unknown"),
+        "appTitle": app.title,
+        "modules": loaded,
+    }
+    payload = json.dumps(report, indent=2)
+    if out_path:
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+    if sys.stdout is not None:
+        print(payload, flush=True)
+    return 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Exness MT5 Local Execution Bridge")
     parser.add_argument("--port", type=int, default=BRIDGE_PORT)
     parser.add_argument("--rotate-token", action="store_true", help="Generate a fresh 256-bit bridge token")
+    parser.add_argument("--self-test", action="store_true", help="Verify frozen NumPy, MetaTrader5, and FastAPI imports and exit")
+    parser.add_argument("--self-test-out", type=str, default=None, help="Optional JSON output path for --self-test")
     args = parser.parse_args()
+
+    if args.self_test:
+        sys.exit(run_packaged_self_test(args.self_test_out))
 
     if args.rotate_token:
         BRIDGE_TOKEN = load_or_create_bridge_token(rotate=True)
