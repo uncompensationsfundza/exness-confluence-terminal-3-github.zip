@@ -175,18 +175,32 @@ function recordBridgeLog(entry: Omit<BridgeRequestLog, 'id' | 'timestampMs'>) {
     timestampMs: Date.now(),
     ...entry,
   };
-  bridgeRequestLogs.unshift(full);
-  if (bridgeRequestLogs.length > 150) {
-    bridgeRequestLogs.length = 150;
+
+  const isOfflineHealthProbe =
+    full.endpoint === '/health' && full.outcome === 'NETWORK_ERROR';
+  const prevTop = bridgeRequestLogs[0];
+  if (
+    isOfflineHealthProbe &&
+    prevTop &&
+    prevTop.endpoint === '/health' &&
+    prevTop.outcome === 'NETWORK_ERROR'
+  ) {
+    // Refresh the top offline /health probe entry in place so real endpoint errors aren't displaced
+    bridgeRequestLogs[0] = full;
+  } else {
+    bridgeRequestLogs.unshift(full);
+    if (bridgeRequestLogs.length > 150) {
+      bridgeRequestLogs.length = 150;
+    }
   }
 
   const symInfo = full.symbol
     ? ` symbol=${full.symbol}${full.timeframe ? ` tf=${full.timeframe}` : ''}`
     : '';
   const line = `[MT5-BRIDGE] ${full.method} ${full.endpoint}${symInfo} attempt=${full.attempt}/${full.maxAttempts} duration=${full.durationMs}ms status=${full.httpStatus ?? 'NONE'} outcome=${full.outcome}${full.error ? ` error="${full.error}"` : ''}`;
-  if (full.outcome !== 'OK') {
+  if (full.outcome !== 'OK' && !isOfflineHealthProbe) {
     console.warn(line);
-  } else if (full.durationMs >= 1000) {
+  } else if (full.outcome === 'OK' && full.durationMs >= 1000) {
     console.log(line);
   }
 }
@@ -549,7 +563,7 @@ async function refreshBridgeHealth(): Promise<BridgeDiagnostics> {
         accountLogin?: number;
         accountServer?: string;
         accountTradeMode: AccountMode;
-      }>('/health', undefined, 8000, { retries: 1 });
+      }>('/health', undefined, 8000, { retries: state.bridge.status === 'CONNECTED' ? 1 : 0 });
 
       state.bridge = withLatestBridgeLogs({
         status: 'CONNECTED',
