@@ -78,7 +78,11 @@ function startBundledServices(bridgeToken) {
     ? []
     : [path.join(resourcesDir, 'bridge', 'mt5_bridge.py')];
 
-  const bridgeLog = fs.openSync(path.join(logsDir, 'bridge.log'), 'a');
+  const bridgeLogPath = path.join(logsDir, 'bridge.log');
+  if (isPackaged && !fs.existsSync(bridgeExe)) {
+    throw new Error(`Bundled MT5 bridge binary not found at: ${bridgeExe}`);
+  }
+  const bridgeLog = fs.openSync(bridgeLogPath, 'a');
   bridgeProcess = spawn(bridgeExe, bridgeArgs, {
     env: {
       ...process.env,
@@ -89,6 +93,13 @@ function startBundledServices(bridgeToken) {
     },
     windowsHide: true,
     stdio: ['ignore', bridgeLog, bridgeLog],
+  });
+  fs.closeSync(bridgeLog);
+  bridgeProcess.on('error', (err) => {
+    fs.appendFileSync(bridgeLogPath, `[${new Date().toISOString()}] bridge spawn error: ${err.message}\n`);
+  });
+  bridgeProcess.on('exit', (code, signal) => {
+    fs.appendFileSync(bridgeLogPath, `[${new Date().toISOString()}] mt5_bridge exited (code=${code}, signal=${signal})\n`);
   });
 
   // 2. Spawn bundled Node.js + standalone Express server.cjs (zero Node install required)
@@ -102,8 +113,16 @@ function startBundledServices(bridgeToken) {
     ? path.join(serverDir, 'server.cjs')
     : path.join(serverDir, 'server.ts');
 
+  if (isPackaged && !fs.existsSync(nodeExe)) {
+    throw new Error(`Bundled Node runtime not found at: ${nodeExe}`);
+  }
+  if (!fs.existsSync(serverEntry)) {
+    throw new Error(`Bundled server entry not found at: ${serverEntry}`);
+  }
+
   const serverArgs = isPackaged ? [serverEntry] : ['--import', 'tsx', serverEntry];
-  const serverLog = fs.openSync(path.join(logsDir, 'server.log'), 'a');
+  const serverLogPath = path.join(logsDir, 'server.log');
+  const serverLog = fs.openSync(serverLogPath, 'a');
 
   serverProcess = spawn(nodeExe, serverArgs, {
     cwd: serverDir,
@@ -117,13 +136,19 @@ function startBundledServices(bridgeToken) {
     windowsHide: true,
     stdio: ['ignore', serverLog, serverLog],
   });
+  fs.closeSync(serverLog);
+  serverProcess.on('error', (err) => {
+    fs.appendFileSync(serverLogPath, `[${new Date().toISOString()}] server spawn error: ${err.message}\n`);
+  });
+  serverProcess.on('exit', (code, signal) => {
+    fs.appendFileSync(serverLogPath, `[${new Date().toISOString()}] server exited (code=${code}, signal=${signal})\n`);
+  });
 }
 
 async function createWindow() {
   const bridgeToken = loadOrCreatePersistentBridgeToken();
-  startBundledServices(bridgeToken);
-
   try {
+    startBundledServices(bridgeToken);
     await waitForServer(`http://127.0.0.1:${SERVER_PORT}/api/health`);
   } catch (err) {
     dialog.showErrorBox(
