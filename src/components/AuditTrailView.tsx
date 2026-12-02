@@ -16,6 +16,7 @@ const DECISIONS: ('ALL' | AuditTrailEntry['decision'])[] = [
   'REJECTED_AI_VETO',
   'BLOCKED_MODE_MISMATCH',
   'MT5_DATA_ERROR',
+  'EXECUTION_ERROR',
   'EMERGENCY_STOP',
 ];
 
@@ -71,7 +72,8 @@ export const AuditTrailView: React.FC<AuditTrailViewProps> = ({ entries }) => {
                     ? 'text-slate-400'
                     : entry.decision === 'EMERGENCY_STOP' ||
                         entry.decision === 'BLOCKED_MODE_MISMATCH' ||
-                        entry.decision === 'MT5_DATA_ERROR'
+                        entry.decision === 'MT5_DATA_ERROR' ||
+                        entry.decision === 'EXECUTION_ERROR'
                       ? 'text-red-500'
                       : 'text-amber-500';
 
@@ -121,11 +123,20 @@ export const AuditTrailView: React.FC<AuditTrailViewProps> = ({ entries }) => {
                       <div className="md:col-span-2">
                         Exact Reason: <span className="text-slate-900 dark:text-slate-200">{entry.exactReason || entry.summary}</span>
                       </div>
-                      {entry.cooldownStatus && (
+                      {entry.diagnostic && (
                         <div className="md:col-span-2">
-                          Cooldown Status:{' '}
-                          <span className={entry.cooldownStatus.active ? 'text-amber-500' : 'text-emerald-500'}>
-                            {entry.cooldownStatus.reason}
+                          Diagnostic Status:{' '}
+                          <span className="text-slate-900 dark:text-slate-200 font-semibold">
+                            {entry.diagnostic.label}
+                          </span>{' '}
+                          ({entry.diagnostic.category})
+                        </div>
+                      )}
+                      {entry.duplicateStatus && (
+                        <div className="md:col-span-2">
+                          Duplicate Signal Guard:{' '}
+                          <span className={entry.duplicateStatus.duplicateBlocked ? 'text-amber-500' : 'text-emerald-500'}>
+                            {entry.duplicateStatus.reason}
                           </span>
                         </div>
                       )}

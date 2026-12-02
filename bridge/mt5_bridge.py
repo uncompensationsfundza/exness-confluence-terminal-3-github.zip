@@ -18,6 +18,7 @@ import json
 import os
 import secrets
 import sys
+import threading
 import time
 from typing import Dict, List, Literal, Optional
 
@@ -93,6 +94,10 @@ TF_SECONDS = {
 }
 
 
+# MetaTrader5's Windows IPC pipe is not thread-safe across concurrent FastAPI threadpool workers.
+MT5_IPC_LOCK = threading.RLock()
+
+
 def verify_local_auth(
     request: Request,
     x_bridge_token: Optional[str] = Header(default=None),
@@ -106,15 +111,16 @@ def verify_local_auth(
 
 def ensure_mt5_initialized() -> None:
     terminal_path = os.environ.get("MT5_TERMINAL_PATH", "").strip()
-    if mt5.terminal_info() is not None:
-        return
-    ok = mt5.initialize(path=terminal_path) if terminal_path else mt5.initialize()
-    if not ok:
-        code, msg = mt5.last_error()
-        raise HTTPException(
-            status_code=503,
-            detail=f"MT5 initialize failed ({code}): {msg}. Ensure Exness MT5 terminal is installed and running.",
-        )
+    with MT5_IPC_LOCK:
+        if mt5.terminal_info() is not None:
+            return
+        ok = mt5.initialize(path=terminal_path) if terminal_path else mt5.initialize()
+        if not ok:
+            code, msg = mt5.last_error()
+            raise HTTPException(
+                status_code=503,
+                detail=f"MT5 initialize failed ({code}): {msg}. Ensure Exness MT5 terminal is installed and running.",
+            )
 
 
 def classify_symbol(name: str, path: str) -> str:
@@ -174,29 +180,12 @@ class SwitchAccountRequest(BaseModel):
 
 @app.get("/health", dependencies=[Depends(verify_local_auth)])
 def health(allow_offline: bool = Query(default=False)):
-    try:
-        ensure_mt5_initialized()
-    except HTTPException:
-        if not allow_offline:
-            raise
-        return {
-            "status": "BRIDGE_READY_MT5_OFFLINE",
-            "bridgeReady": True,
-            "terminalConnected": False,
-            "terminalPath": "",
-            "terminalBuild": 0,
-            "mt5TradeAllowed": False,
-            "algoTradingEnabledInMt5": False,
-            "accountTradeMode": ARMED_BRIDGE_MODE,
-            "armedBridgeMode": ARMED_BRIDGE_MODE,
-            "numpyVersion": getattr(np, "__version__", "unknown"),
-            "mt5PackageVersion": getattr(mt5, "__version__", "unknown"),
-            "serverTimeMs": int(time.time() * 1000),
-        }
-    term = mt5.terminal_info()
-    acc = mt5.account_info()
-    if term is None or acc is None:
-        if allow_offline:
+    with MT5_IPC_LOCK:
+        try:
+            ensure_mt5_initialized()
+        except HTTPException:
+            if not allow_offline:
+                raise
             return {
                 "status": "BRIDGE_READY_MT5_OFFLINE",
                 "bridgeReady": True,
@@ -205,174 +194,264 @@ def health(allow_offline: bool = Query(default=False)):
                 "terminalBuild": 0,
                 "mt5TradeAllowed": False,
                 "algoTradingEnabledInMt5": False,
+                "accountLogin": None,
+                "accountServer": None,
                 "accountTradeMode": ARMED_BRIDGE_MODE,
                 "armedBridgeMode": ARMED_BRIDGE_MODE,
                 "numpyVersion": getattr(np, "__version__", "unknown"),
                 "mt5PackageVersion": getattr(mt5, "__version__", "unknown"),
                 "serverTimeMs": int(time.time() * 1000),
             }
-        raise HTTPException(status_code=503, detail="MT5 terminal or account unavailable")
-    return {
-        "status": "CONNECTED",
-        "terminalConnected": bool(term.connected),
-        "terminalPath": term.path,
-        "terminalBuild": term.build,
-        "mt5TradeAllowed": bool(acc.trade_allowed),
-        "algoTradingEnabledInMt5": bool(term.trade_allowed),
-        "accountTradeMode": map_trade_mode(acc.trade_mode),
-        "armedBridgeMode": ARMED_BRIDGE_MODE,
-        "serverTimeMs": int(time.time() * 1000),
-    }
+        term = mt5.terminal_info()
+        acc = mt5.account_info()
+        if term is None or acc is None:
+            if allow_offline:
+                return {
+                    "status": "BRIDGE_READY_MT5_OFFLINE",
+                    "bridgeReady": True,
+                    "terminalConnected": False,
+                    "terminalPath": term.path if term else "",
+                    "terminalBuild": term.build if term else 0,
+                    "mt5TradeAllowed": False,
+                    "algoTradingEnabledInMt5": False,
+                    "accountLogin": None,
+                    "accountServer": None,
+                    "accountTradeMode": ARMED_BRIDGE_MODE,
+                    "armedBridgeMode": ARMED_BRIDGE_MODE,
+                    "numpyVersion": getattr(np, "__version__", "unknown"),
+                    "mt5PackageVersion": getattr(mt5, "__version__", "unknown"),
+                    "serverTimeMs": int(time.time() * 1000),
+                }
+            raise HTTPException(status_code=503, detail="MT5 terminal or account unavailable (not signed in)")
+        if not bool(term.connected):
+            if allow_offline:
+                return {
+                    "status": "BRIDGE_READY_MT5_OFFLINE",
+                    "bridgeReady": True,
+                    "terminalConnected": False,
+                    "terminalPath": term.path,
+                    "terminalBuild": term.build,
+                    "mt5TradeAllowed": bool(acc.trade_allowed),
+                    "algoTradingEnabledInMt5": bool(term.trade_allowed),
+                    "accountLogin": int(acc.login),
+                    "accountServer": str(acc.server),
+                    "accountTradeMode": map_trade_mode(acc.trade_mode),
+                    "armedBridgeMode": ARMED_BRIDGE_MODE,
+                    "numpyVersion": getattr(np, "__version__", "unknown"),
+                    "mt5PackageVersion": getattr(mt5, "__version__", "unknown"),
+                    "serverTimeMs": int(time.time() * 1000),
+                }
+            raise HTTPException(
+                status_code=503,
+                detail=f"MT5 terminal at {term.path} is disconnected from broker server {acc.server} (account #{acc.login}).",
+            )
+        return {
+            "status": "CONNECTED",
+            "terminalConnected": True,
+            "terminalPath": term.path,
+            "terminalBuild": term.build,
+            "mt5TradeAllowed": bool(acc.trade_allowed),
+            "algoTradingEnabledInMt5": bool(term.trade_allowed),
+            "accountLogin": int(acc.login),
+            "accountServer": str(acc.server),
+            "accountTradeMode": map_trade_mode(acc.trade_mode),
+            "armedBridgeMode": ARMED_BRIDGE_MODE,
+            "serverTimeMs": int(time.time() * 1000),
+        }
 
 
 @app.post("/account/switch", dependencies=[Depends(verify_local_auth)])
 def switch_account(req: SwitchAccountRequest):
     global ARMED_BRIDGE_MODE
-    ensure_mt5_initialized()
+    with MT5_IPC_LOCK:
+        ensure_mt5_initialized()
 
-    if req.mode == "REAL" and req.confirmPhrase.strip() != "ENABLE REAL EXECUTION":
-        raise HTTPException(
-            status_code=400,
-            detail='Switching bridge to REAL requires confirmPhrase="ENABLE REAL EXECUTION".',
-        )
+        if req.mode == "REAL" and req.confirmPhrase.strip() != "ENABLE REAL EXECUTION":
+            raise HTTPException(
+                status_code=400,
+                detail='Switching bridge to REAL requires confirmPhrase="ENABLE REAL EXECUTION".',
+            )
 
-    if req.login is not None and req.password is not None and req.server is not None:
-        ok = mt5.login(login=req.login, password=req.password, server=req.server)
-        if not ok:
-            code, msg = mt5.last_error()
-            raise HTTPException(status_code=400, detail=f"MT5 login failed ({code}): {msg}")
+        if req.login is not None and req.password is not None and req.server is not None:
+            ok = mt5.login(login=req.login, password=req.password, server=req.server)
+            if not ok:
+                code, msg = mt5.last_error()
+                raise HTTPException(status_code=400, detail=f"MT5 login failed ({code}): {msg}")
 
-    acc = mt5.account_info()
-    if acc is None:
-        raise HTTPException(status_code=503, detail="MT5 account unavailable after switch")
+        acc = mt5.account_info()
+        if acc is None:
+            raise HTTPException(status_code=503, detail="MT5 account unavailable after switch")
 
-    actual_mode = map_trade_mode(acc.trade_mode)
-    if actual_mode != req.mode:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Connected Exness MT5 account #{acc.login} is {actual_mode}, not {req.mode}. Switch accounts in MT5 or provide {req.mode} login credentials.",
-        )
+        actual_mode = map_trade_mode(acc.trade_mode)
+        if actual_mode != req.mode:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Connected Exness MT5 account #{acc.login} is {actual_mode}, not {req.mode}. Switch accounts in MT5 or provide {req.mode} login credentials.",
+            )
 
-    ARMED_BRIDGE_MODE = req.mode
-    return {
-        "armedBridgeMode": ARMED_BRIDGE_MODE,
-        "login": acc.login,
-        "server": acc.server,
-        "tradeMode": actual_mode,
-    }
+        ARMED_BRIDGE_MODE = req.mode
+        return {
+            "armedBridgeMode": ARMED_BRIDGE_MODE,
+            "login": acc.login,
+            "server": acc.server,
+            "tradeMode": actual_mode,
+        }
 
 
 @app.get("/account", dependencies=[Depends(verify_local_auth)])
 def account():
-    ensure_mt5_initialized()
-    acc = mt5.account_info()
-    if acc is None:
-        raise HTTPException(status_code=503, detail="MT5 account_info() returned None")
+    with MT5_IPC_LOCK:
+        ensure_mt5_initialized()
+        term = mt5.terminal_info()
+        acc = mt5.account_info()
+        if term is None or acc is None:
+            raise HTTPException(status_code=503, detail="MT5 account_info() returned None")
+        if not bool(term.connected):
+            raise HTTPException(
+                status_code=503,
+                detail=f"MT5 terminal is offline from broker server {acc.server} (account #{acc.login}).",
+            )
 
-    realized_pnl_today = 0.0
-    try:
-        now_utc = datetime.now(timezone.utc)
-        day_start_utc = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
-        deals = mt5.history_deals_get(day_start_utc, now_utc)
-        if deals:
-            out_entries = {getattr(mt5, "DEAL_ENTRY_OUT", 1), getattr(mt5, "DEAL_ENTRY_INOUT", 2)}
-            trade_types = {getattr(mt5, "DEAL_TYPE_BUY", 0), getattr(mt5, "DEAL_TYPE_SELL", 1)}
-            for d in deals:
-                if getattr(d, "entry", None) in out_entries and getattr(d, "type", None) in trade_types:
-                    realized_pnl_today += (
-                        float(getattr(d, "profit", 0.0) or 0.0)
-                        + float(getattr(d, "swap", 0.0) or 0.0)
-                        + float(getattr(d, "commission", 0.0) or 0.0)
-                        + float(getattr(d, "fee", 0.0) or 0.0)
-                    )
-    except Exception:
         realized_pnl_today = 0.0
+        try:
+            now_utc = datetime.now(timezone.utc)
+            day_start_utc = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+            deals = mt5.history_deals_get(day_start_utc, now_utc)
+            if deals:
+                out_entries = {getattr(mt5, "DEAL_ENTRY_OUT", 1), getattr(mt5, "DEAL_ENTRY_INOUT", 2)}
+                trade_types = {getattr(mt5, "DEAL_TYPE_BUY", 0), getattr(mt5, "DEAL_TYPE_SELL", 1)}
+                for d in deals:
+                    if getattr(d, "entry", None) in out_entries and getattr(d, "type", None) in trade_types:
+                        realized_pnl_today += (
+                            float(getattr(d, "profit", 0.0) or 0.0)
+                            + float(getattr(d, "swap", 0.0) or 0.0)
+                            + float(getattr(d, "commission", 0.0) or 0.0)
+                            + float(getattr(d, "fee", 0.0) or 0.0)
+                        )
+        except Exception:
+            realized_pnl_today = 0.0
 
-    balance = float(acc.balance)
-    equity = float(acc.equity)
-    floating_pnl = float(getattr(acc, "profit", equity - balance) or (equity - balance))
+        balance = float(acc.balance)
+        equity = float(acc.equity)
+        floating_pnl = float(getattr(acc, "profit", equity - balance) or (equity - balance))
 
-    return {
-        "login": acc.login,
-        "server": acc.server,
-        "name": acc.name,
-        "currency": acc.currency,
-        "leverage": acc.leverage,
-        "balance": balance,
-        "equity": equity,
-        "margin": float(acc.margin),
-        "freeMargin": float(acc.margin_free),
-        "marginLevel": float(acc.margin_level or 0.0),
-        "realizedPnlToday": round(realized_pnl_today, 2),
-        "floatingPnl": round(floating_pnl, 2),
-        "tradeMode": map_trade_mode(acc.trade_mode),
-    }
+        return {
+            "login": acc.login,
+            "server": acc.server,
+            "name": acc.name,
+            "currency": acc.currency,
+            "leverage": acc.leverage,
+            "balance": balance,
+            "equity": equity,
+            "margin": float(acc.margin),
+            "freeMargin": float(acc.margin_free),
+            "marginLevel": float(acc.margin_level or 0.0),
+            "realizedPnlToday": round(realized_pnl_today, 2),
+            "floatingPnl": round(floating_pnl, 2),
+            "tradeMode": map_trade_mode(acc.trade_mode),
+        }
+
+
+DEFAULT_STARTER_SYMBOLS = (
+    "EURUSDm", "GBPUSDm", "USDJPYm", "USDCHFm", "AUDUSDm", "USDCADm", "NZDUSDm",
+    "EURJPYm", "GBPJPYm", "XAUUSDm", "XAGUSDm", "BTCUSDm", "US500m", "USOILm",
+    "EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "BTCUSD",
+)
 
 
 @app.get("/symbols", dependencies=[Depends(verify_local_auth)])
-def symbols(limit: int = Query(default=80, ge=1, le=500)):
-    ensure_mt5_initialized()
-    all_syms = mt5.symbols_get()
-    if all_syms is None:
-        return {"symbols": [], "bridgeFetchedAtMs": int(time.time() * 1000)}
+def symbols(limit: int = Query(default=40, ge=1, le=500)):
+    with MT5_IPC_LOCK:
+        ensure_mt5_initialized()
+        term = mt5.terminal_info()
+        acc = mt5.account_info()
+        if term is None or acc is None or not bool(term.connected):
+            raise HTTPException(status_code=503, detail="MT5 terminal is disconnected from Exness server.")
 
-    # Prioritize already-subscribed Market Watch symbols first to prevent slow IPC sync timeouts
-    prioritized = sorted(all_syms, key=lambda item: (0 if item.visible else 1, item.name))
-    auto_selected = 0
-    max_auto_select = 25
-    fetched_at_ms = int(time.time() * 1000)
+        all_syms = mt5.symbols_get()
+        if all_syms is None:
+            code, msg = mt5.last_error()
+            raise HTTPException(
+                status_code=503,
+                detail=f"mt5.symbols_get() failed ({code}): {msg}",
+            )
 
-    results = []
-    for s in prioritized:
-        if s.trade_mode == mt5.SYMBOL_TRADE_MODE_DISABLED:
-            continue
-        if not s.visible:
-            if auto_selected >= max_auto_select:
+        tradable = [s for s in all_syms if s.trade_mode != mt5.SYMBOL_TRADE_MODE_DISABLED]
+        visible_syms = sorted([s for s in tradable if s.visible], key=lambda item: item.name)
+        hidden_by_name = {s.name: s for s in tradable if not s.visible}
+
+        # Only auto-select a curated core set when Market Watch has fewer than 12 visible symbols.
+        # Avoid activating 25+ cold alphabetical broker symbols per scan which blocks MT5 IPC.
+        auto_selected = 0
+        if len(visible_syms) < 12:
+            for starter_name in DEFAULT_STARTER_SYMBOLS:
+                if len(visible_syms) + auto_selected >= 12:
+                    break
+                if starter_name in hidden_by_name:
+                    if mt5.symbol_select(starter_name, True):
+                        auto_selected += 1
+                        visible_syms.append(hidden_by_name.pop(starter_name))
+
+            if len(visible_syms) < 12:
+                for s in sorted(hidden_by_name.values(), key=lambda item: item.name):
+                    if len(visible_syms) >= 12:
+                        break
+                    if mt5.symbol_select(s.name, True):
+                        visible_syms.append(s)
+
+        fetched_at_ms = int(time.time() * 1000)
+        results = []
+        for s in visible_syms:
+            tick = mt5.symbol_info_tick(s.name)
+            if tick is None or tick.bid <= 0 or tick.ask <= 0:
                 continue
-            mt5.symbol_select(s.name, True)
-            auto_selected += 1
-        tick = mt5.symbol_info_tick(s.name)
-        if tick is None or tick.bid <= 0 or tick.ask <= 0:
-            continue
-        trade_mode = (
-            "FULL"
-            if s.trade_mode == mt5.SYMBOL_TRADE_MODE_FULL
-            else "CLOSEONLY"
-            if s.trade_mode == mt5.SYMBOL_TRADE_MODE_CLOSEONLY
-            else "DISABLED"
-        )
-        margin_init = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY, s.name, 1.0, tick.ask) or 0.0
-        results.append(
-            {
-                "symbol": s.name,
-                "description": s.description,
-                "category": classify_symbol(s.name, s.path),
-                "digits": int(s.digits),
-                "point": float(s.point),
-                "tickSize": float(s.trade_tick_size or s.point),
-                "tickValue": float(s.trade_tick_value or 1.0),
-                "contractSize": float(s.trade_contract_size or 100000.0),
-                "volumeMin": float(s.volume_min),
-                "volumeMax": float(s.volume_max),
-                "volumeStep": float(s.volume_step),
-                "stopsLevel": int(s.trade_stops_level),
-                "freezeLevel": int(s.trade_freeze_level),
-                "spreadPoints": int(s.spread),
-                "bid": float(tick.bid),
-                "ask": float(tick.ask),
-                "tickTimestampMs": int(tick.time_msc),
-                "tickTimeSec": int(tick.time),
-                "bridgeFetchedAtMs": fetched_at_ms,
-                "tradeMode": trade_mode,
-                "marginInitial": float(margin_init),
-                "baseCurrency": s.currency_base,
-                "quoteCurrency": s.currency_profit,
-            }
-        )
-        if len(results) >= limit:
-            break
+            trade_mode = (
+                "FULL"
+                if s.trade_mode == mt5.SYMBOL_TRADE_MODE_FULL
+                else "CLOSEONLY"
+                if s.trade_mode == mt5.SYMBOL_TRADE_MODE_CLOSEONLY
+                else "DISABLED"
+            )
+            margin_init = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY, s.name, 1.0, tick.ask) or 0.0
+            results.append(
+                {
+                    "symbol": s.name,
+                    "description": s.description,
+                    "category": classify_symbol(s.name, s.path),
+                    "digits": int(s.digits),
+                    "point": float(s.point),
+                    "tickSize": float(s.trade_tick_size or s.point),
+                    "tickValue": float(s.trade_tick_value or 1.0),
+                    "contractSize": float(s.trade_contract_size or 100000.0),
+                    "volumeMin": float(s.volume_min),
+                    "volumeMax": float(s.volume_max),
+                    "volumeStep": float(s.volume_step),
+                    "stopsLevel": int(s.trade_stops_level),
+                    "freezeLevel": int(s.trade_freeze_level),
+                    "spreadPoints": int(s.spread),
+                    "bid": float(tick.bid),
+                    "ask": float(tick.ask),
+                    "tickTimestampMs": int(tick.time_msc),
+                    "tickTimeSec": int(tick.time),
+                    "bridgeFetchedAtMs": fetched_at_ms,
+                    "tradeMode": trade_mode,
+                    "marginInitial": float(margin_init),
+                    "baseCurrency": s.currency_base,
+                    "quoteCurrency": s.currency_profit,
+                }
+            )
+            if len(results) >= limit:
+                break
 
-    return {"symbols": results, "bridgeFetchedAtMs": fetched_at_ms}
+        return {
+            "symbols": results,
+            "totalBrokerSymbols": len(all_syms),
+            "marketWatchVisibleCount": len(visible_syms),
+            "accountLogin": int(acc.login),
+            "accountServer": str(acc.server),
+            "accountTradeMode": map_trade_mode(acc.trade_mode),
+            "bridgeFetchedAtMs": fetched_at_ms,
+        }
 
 
 @app.get("/candles/{symbol}", dependencies=[Depends(verify_local_auth)])
@@ -381,250 +460,300 @@ def candles(
     timeframe: Literal["M5", "M15", "M30", "H1", "H4", "D1"] = "H1",
     count: int = Query(default=300, ge=30, le=2000),
 ):
-    ensure_mt5_initialized()
-    if not mt5.symbol_select(symbol, True):
-        raise HTTPException(status_code=404, detail=f"Symbol {symbol} not available in MT5")
-    tf_const = TIMEFRAME_MAP[timeframe]
-    rates = mt5.copy_rates_from_pos(symbol, tf_const, 0, count)
-    if rates is None or len(rates) == 0:
-        raise HTTPException(status_code=404, detail=f"No candle rates returned for {symbol} {timeframe}")
+    with MT5_IPC_LOCK:
+        ensure_mt5_initialized()
+        term = mt5.terminal_info()
+        acc = mt5.account_info()
+        if term is None or acc is None or not bool(term.connected):
+            raise HTTPException(
+                status_code=503,
+                detail="MT5 terminal is offline or not logged into an Exness account.",
+            )
 
-    tf_sec = TF_SECONDS[timeframe]
-    now_sec = int(time.time())
-    fetched_at_ms = int(time.time() * 1000)
-    out = []
-    for idx, r in enumerate(rates):
-        bar_time = int(r["time"])
-        is_closed = idx < len(rates) - 1 and (bar_time + tf_sec <= now_sec + 5)
-        out.append(
-            {
-                "time": bar_time,
-                "open": float(r["open"]),
-                "high": float(r["high"]),
-                "low": float(r["low"]),
-                "close": float(r["close"]),
-                "tickVolume": int(r["tick_volume"]),
-                "spreadPoints": int(r["spread"]),
-                "isClosed": bool(is_closed),
-            }
-        )
-    return {
-        "symbol": symbol,
-        "timeframe": timeframe,
-        "bridgeFetchedAtMs": fetched_at_ms,
-        "candles": out,
-    }
+        sym_info = mt5.symbol_info(symbol)
+        if sym_info is None:
+            similar = [s.name for s in (mt5.symbols_get(group=f"*{symbol[:6]}*") or [])[:5]]
+            hint = f" Similar broker symbols: {', '.join(similar)}" if similar else ""
+            raise HTTPException(
+                status_code=404,
+                detail=f"Symbol '{symbol}' not found in broker catalogue on #{acc.login} ({acc.server}).{hint}",
+            )
+
+        if not sym_info.visible:
+            if not mt5.symbol_select(symbol, True):
+                code, msg = mt5.last_error()
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Symbol '{symbol}' exists in catalogue but failed Market Watch selection ({code}): {msg}",
+                )
+            sym_info = mt5.symbol_info(symbol) or sym_info
+
+        tf_const = TIMEFRAME_MAP[timeframe]
+        rates = mt5.copy_rates_from_pos(symbol, tf_const, 0, count)
+        if rates is None or len(rates) == 0:
+            # One brief hydration retry when MT5 is downloading history for a newly selected symbol/TF
+            time.sleep(0.25)
+            rates = mt5.copy_rates_from_pos(symbol, tf_const, 0, count)
+
+        if rates is None or len(rates) == 0:
+            code, msg = mt5.last_error()
+            raise HTTPException(
+                status_code=502,
+                detail=f"MT5 returned 0 {timeframe} candles for {symbol} (visible={bool(sym_info.visible)}, account=#{acc.login}, mt5_error={code}: {msg})",
+            )
+
+        tf_sec = TF_SECONDS[timeframe]
+        now_sec = int(time.time())
+        fetched_at_ms = int(time.time() * 1000)
+        out = []
+        for idx, r in enumerate(rates):
+            bar_time = int(r["time"])
+            is_closed = idx < len(rates) - 1 and (bar_time + tf_sec <= now_sec + 5)
+            out.append(
+                {
+                    "time": bar_time,
+                    "open": float(r["open"]),
+                    "high": float(r["high"]),
+                    "low": float(r["low"]),
+                    "close": float(r["close"]),
+                    "tickVolume": int(r["tick_volume"]),
+                    "spreadPoints": int(r["spread"]),
+                    "isClosed": bool(is_closed),
+                }
+            )
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "count": len(out),
+            "visible": bool(sym_info.visible),
+            "accountLogin": int(acc.login),
+            "accountServer": str(acc.server),
+            "accountTradeMode": map_trade_mode(acc.trade_mode),
+            "bridgeFetchedAtMs": fetched_at_ms,
+            "candles": out,
+        }
 
 
 @app.get("/positions", dependencies=[Depends(verify_local_auth)])
 def positions():
-    ensure_mt5_initialized()
-    acc = mt5.account_info()
-    mode = map_trade_mode(acc.trade_mode) if acc else "DEMO"
-    pos_list = mt5.positions_get() or []
-    orders_list = mt5.orders_get() or []
-    return {
-        "positions": [
-            {
-                "ticket": str(p.ticket),
-                "symbol": p.symbol,
-                "direction": "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL",
-                "volume": float(p.volume),
-                "openPrice": float(p.price_open),
-                "currentPrice": float(p.price_current),
-                "stopLoss": float(p.sl),
-                "takeProfit": float(p.tp),
-                "initialStopLoss": float(p.sl),
-                "openTime": int(p.time),
-                "profit": float(p.profit),
-                "swap": float(p.swap),
-                "commission": 0.0,
-                "magic": int(p.magic),
-                "comment": p.comment,
-                "breakEvenApplied": False,
-                "trailingStopActive": False,
-                "currentR": 0.0,
-                "accountMode": mode,
-            }
-            for p in pos_list
-        ],
-        "orders": [
-            {
-                "ticket": str(o.ticket),
-                "symbol": o.symbol,
-                "type": str(o.type),
-                "volume": float(o.volume_current),
-                "priceOpen": float(o.price_open),
-                "stopLoss": float(o.sl),
-                "takeProfit": float(o.tp),
-                "setupTime": int(o.time_setup),
-                "comment": o.comment,
-                "accountMode": mode,
-            }
-            for o in orders_list
-        ],
-    }
+    with MT5_IPC_LOCK:
+        ensure_mt5_initialized()
+        term = mt5.terminal_info()
+        acc = mt5.account_info()
+        if term is None or acc is None or not bool(term.connected):
+            raise HTTPException(
+                status_code=503,
+                detail="MT5 terminal is offline or not logged into an Exness account.",
+            )
+        mode = map_trade_mode(acc.trade_mode)
+        pos_list = mt5.positions_get() or []
+        orders_list = mt5.orders_get() or []
+        return {
+            "positions": [
+                {
+                    "ticket": str(p.ticket),
+                    "symbol": p.symbol,
+                    "direction": "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL",
+                    "volume": float(p.volume),
+                    "openPrice": float(p.price_open),
+                    "currentPrice": float(p.price_current),
+                    "stopLoss": float(p.sl),
+                    "takeProfit": float(p.tp),
+                    "initialStopLoss": float(p.sl),
+                    "openTime": int(p.time),
+                    "profit": float(p.profit),
+                    "swap": float(p.swap),
+                    "commission": 0.0,
+                    "magic": int(p.magic),
+                    "comment": p.comment,
+                    "breakEvenApplied": False,
+                    "trailingStopActive": False,
+                    "currentR": 0.0,
+                    "accountMode": mode,
+                }
+                for p in pos_list
+            ],
+            "orders": [
+                {
+                    "ticket": str(o.ticket),
+                    "symbol": o.symbol,
+                    "type": str(o.type),
+                    "volume": float(o.volume_current),
+                    "priceOpen": float(o.price_open),
+                    "stopLoss": float(o.sl),
+                    "takeProfit": float(o.tp),
+                    "setupTime": int(o.time_setup),
+                    "comment": o.comment,
+                    "accountMode": mode,
+                }
+                for o in orders_list
+            ],
+        }
 
 
 @app.post("/order/send", dependencies=[Depends(verify_local_auth)])
 def order_send(req: OrderSendRequest):
-    ensure_mt5_initialized()
-    now = time.time()
-    for k in [key for key, ts in RECENT_IDEMPOTENCY_KEYS.items() if now - ts > IDEMPOTENCY_TTL_SEC]:
-        del RECENT_IDEMPOTENCY_KEYS[k]
+    with MT5_IPC_LOCK:
+        ensure_mt5_initialized()
+        now = time.time()
+        for k in [key for key, ts in RECENT_IDEMPOTENCY_KEYS.items() if now - ts > IDEMPOTENCY_TTL_SEC]:
+            del RECENT_IDEMPOTENCY_KEYS[k]
 
-    if req.idempotencyKey in RECENT_IDEMPOTENCY_KEYS:
-        raise HTTPException(status_code=409, detail="Duplicate idempotencyKey blocked")
+        if req.idempotencyKey in RECENT_IDEMPOTENCY_KEYS:
+            raise HTTPException(status_code=409, detail="Duplicate idempotencyKey blocked")
 
-    acc = mt5.account_info()
-    term = mt5.terminal_info()
-    if acc is None or term is None:
-        raise HTTPException(status_code=503, detail="MT5 terminal/account offline")
-    if not term.trade_allowed or not acc.trade_allowed:
-        raise HTTPException(status_code=403, detail="AlgoTrading disabled in MT5 terminal")
+        acc = mt5.account_info()
+        term = mt5.terminal_info()
+        if acc is None or term is None or not bool(term.connected):
+            raise HTTPException(status_code=503, detail="MT5 terminal/account offline")
+        if not term.trade_allowed or not acc.trade_allowed:
+            raise HTTPException(status_code=403, detail="AlgoTrading disabled in MT5 terminal")
 
-    actual_mode = map_trade_mode(acc.trade_mode)
-    if actual_mode != req.expectedAccountMode:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Account mode mismatch: expected {req.expectedAccountMode}, MT5 is {actual_mode}",
-        )
+        actual_mode = map_trade_mode(acc.trade_mode)
+        if actual_mode != req.expectedAccountMode:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Account mode mismatch: expected {req.expectedAccountMode}, MT5 is {actual_mode}",
+            )
 
-    sym = mt5.symbol_info(req.symbol)
-    tick = mt5.symbol_info_tick(req.symbol)
-    if sym is None or tick is None:
-        raise HTTPException(status_code=404, detail=f"Symbol {req.symbol} unavailable")
-    if sym.spread > req.maxSpreadPoints:
-        raise HTTPException(status_code=400, detail=f"Spread {sym.spread} exceeds max {req.maxSpreadPoints}")
+        sym = mt5.symbol_info(req.symbol)
+        tick = mt5.symbol_info_tick(req.symbol)
+        if sym is None or tick is None:
+            raise HTTPException(status_code=404, detail=f"Symbol {req.symbol} unavailable")
+        if sym.spread > req.maxSpreadPoints:
+            raise HTTPException(status_code=400, detail=f"Spread {sym.spread} exceeds max {req.maxSpreadPoints}")
 
-    order_type = mt5.ORDER_TYPE_BUY if req.direction == "BUY" else mt5.ORDER_TYPE_SELL
-    price = tick.ask if req.direction == "BUY" else tick.bid
+        order_type = mt5.ORDER_TYPE_BUY if req.direction == "BUY" else mt5.ORDER_TYPE_SELL
+        price = tick.ask if req.direction == "BUY" else tick.bid
 
-    request_dict = {
-        "action": mt5.TRADE_ACTION_DEAL,
-        "symbol": req.symbol,
-        "volume": req.volume,
-        "type": order_type,
-        "price": price,
-        "sl": req.stopLoss,
-        "tp": req.takeProfit,
-        "deviation": req.maxSlippagePoints,
-        "magic": req.magic,
-        "comment": req.comment,
-        "type_time": mt5.ORDER_TIME_GTC,
-        "type_filling": mt5.ORDER_FILLING_IOC,
-    }
+        request_dict = {
+            "action": mt5.TRADE_ACTION_DEAL,
+            "symbol": req.symbol,
+            "volume": req.volume,
+            "type": order_type,
+            "price": price,
+            "sl": req.stopLoss,
+            "tp": req.takeProfit,
+            "deviation": req.maxSlippagePoints,
+            "magic": req.magic,
+            "comment": req.comment,
+            "type_time": mt5.ORDER_TIME_GTC,
+            "type_filling": mt5.ORDER_FILLING_IOC,
+        }
 
-    check = mt5.order_check(request_dict)
-    if check is None or check.retcode != 0:
-        raise HTTPException(
-            status_code=400,
-            detail=f"MT5 order_check rejected: {check.comment if check else mt5.last_error()}",
-        )
+        check = mt5.order_check(request_dict)
+        if check is None or check.retcode != 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"MT5 order_check rejected: {check.comment if check else mt5.last_error()}",
+            )
 
-    result = mt5.order_send(request_dict)
-    if result is None or result.retcode not in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED):
-        raise HTTPException(
-            status_code=400,
-            detail=f"MT5 order_send failed ({result.retcode if result else 'None'}): {result.comment if result else mt5.last_error()}",
-        )
+        result = mt5.order_send(request_dict)
+        if result is None or result.retcode not in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED):
+            raise HTTPException(
+                status_code=400,
+                detail=f"MT5 order_send failed ({result.retcode if result else 'None'}): {result.comment if result else mt5.last_error()}",
+            )
 
-    RECENT_IDEMPOTENCY_KEYS[req.idempotencyKey] = now
-    return {
-        "ticket": str(result.order),
-        "deal": str(result.deal),
-        "price": float(result.price),
-        "volume": float(result.volume),
-        "accountMode": actual_mode,
-    }
+        RECENT_IDEMPOTENCY_KEYS[req.idempotencyKey] = now
+        return {
+            "ticket": str(result.order),
+            "deal": str(result.deal),
+            "price": float(result.price),
+            "volume": float(result.volume),
+            "accountMode": actual_mode,
+        }
 
 
 @app.post("/position/modify", dependencies=[Depends(verify_local_auth)])
 def modify_position(req: ModifyPositionRequest):
-    ensure_mt5_initialized()
-    pos_list = mt5.positions_get(ticket=req.ticket)
-    if not pos_list:
-        raise HTTPException(status_code=404, detail=f"Position {req.ticket} not found")
-    pos = pos_list[0]
-    res = mt5.order_send(
-        {
-            "action": mt5.TRADE_ACTION_SLTP,
-            "symbol": pos.symbol,
-            "position": pos.ticket,
-            "sl": req.stopLoss,
-            "tp": req.takeProfit,
-        }
-    )
-    if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
-        raise HTTPException(status_code=400, detail=f"Modify SL/TP failed: {res.comment if res else mt5.last_error()}")
-    return {"ticket": str(req.ticket), "stopLoss": req.stopLoss, "takeProfit": req.takeProfit}
+    with MT5_IPC_LOCK:
+        ensure_mt5_initialized()
+        pos_list = mt5.positions_get(ticket=req.ticket)
+        if not pos_list:
+            raise HTTPException(status_code=404, detail=f"Position {req.ticket} not found")
+        pos = pos_list[0]
+        res = mt5.order_send(
+            {
+                "action": mt5.TRADE_ACTION_SLTP,
+                "symbol": pos.symbol,
+                "position": pos.ticket,
+                "sl": req.stopLoss,
+                "tp": req.takeProfit,
+            }
+        )
+        if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+            raise HTTPException(status_code=400, detail=f"Modify SL/TP failed: {res.comment if res else mt5.last_error()}")
+        return {"ticket": str(req.ticket), "stopLoss": req.stopLoss, "takeProfit": req.takeProfit}
 
 
 @app.post("/position/close", dependencies=[Depends(verify_local_auth)])
 def close_position(req: ClosePositionRequest):
-    ensure_mt5_initialized()
-    pos_list = mt5.positions_get(ticket=req.ticket)
-    if not pos_list:
-        raise HTTPException(status_code=404, detail=f"Position {req.ticket} not found")
-    pos = pos_list[0]
-    tick = mt5.symbol_info_tick(pos.symbol)
-    if tick is None:
-        raise HTTPException(status_code=503, detail=f"Tick unavailable for {pos.symbol}")
-    close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
-    price = tick.bid if pos.type == mt5.POSITION_TYPE_BUY else tick.ask
-    res = mt5.order_send(
-        {
-            "action": mt5.TRADE_ACTION_DEAL,
-            "symbol": pos.symbol,
-            "volume": pos.volume,
-            "type": close_type,
-            "position": pos.ticket,
-            "price": price,
-            "deviation": req.deviation,
-            "magic": pos.magic,
-            "comment": "ExnessClose",
-            "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
-        }
-    )
-    if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
-        raise HTTPException(status_code=400, detail=f"Close failed: {res.comment if res else mt5.last_error()}")
-    return {"closedTicket": str(req.ticket), "closePrice": float(res.price)}
-
-
-@app.post("/emergency/flatten", dependencies=[Depends(verify_local_auth)])
-def emergency_flatten():
-    ensure_mt5_initialized()
-    cancelled_orders: List[str] = []
-    closed_positions: List[str] = []
-    for o in mt5.orders_get() or []:
-        res = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": o.ticket})
-        if res and res.retcode == mt5.TRADE_RETCODE_DONE:
-            cancelled_orders.append(str(o.ticket))
-    for p in mt5.positions_get() or []:
-        tick = mt5.symbol_info_tick(p.symbol)
-        if not tick:
-            continue
-        close_type = mt5.ORDER_TYPE_SELL if p.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
-        price = tick.bid if p.type == mt5.POSITION_TYPE_BUY else tick.ask
+    with MT5_IPC_LOCK:
+        ensure_mt5_initialized()
+        pos_list = mt5.positions_get(ticket=req.ticket)
+        if not pos_list:
+            raise HTTPException(status_code=404, detail=f"Position {req.ticket} not found")
+        pos = pos_list[0]
+        tick = mt5.symbol_info_tick(pos.symbol)
+        if tick is None:
+            raise HTTPException(status_code=503, detail=f"Tick unavailable for {pos.symbol}")
+        close_type = mt5.ORDER_TYPE_SELL if pos.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
+        price = tick.bid if pos.type == mt5.POSITION_TYPE_BUY else tick.ask
         res = mt5.order_send(
             {
                 "action": mt5.TRADE_ACTION_DEAL,
-                "symbol": p.symbol,
-                "volume": p.volume,
+                "symbol": pos.symbol,
+                "volume": pos.volume,
                 "type": close_type,
-                "position": p.ticket,
+                "position": pos.ticket,
                 "price": price,
-                "deviation": 50,
-                "magic": p.magic,
-                "comment": "EmergencyStop",
+                "deviation": req.deviation,
+                "magic": pos.magic,
+                "comment": "ExnessClose",
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
         )
-        if res and res.retcode == mt5.TRADE_RETCODE_DONE:
-            closed_positions.append(str(p.ticket))
-    return {"cancelledOrders": cancelled_orders, "closedPositions": closed_positions}
+        if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+            raise HTTPException(status_code=400, detail=f"Close failed: {res.comment if res else mt5.last_error()}")
+        return {"closedTicket": str(req.ticket), "closePrice": float(res.price)}
+
+
+@app.post("/emergency/flatten", dependencies=[Depends(verify_local_auth)])
+def emergency_flatten():
+    with MT5_IPC_LOCK:
+        ensure_mt5_initialized()
+        cancelled_orders: List[str] = []
+        closed_positions: List[str] = []
+        for o in mt5.orders_get() or []:
+            res = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": o.ticket})
+            if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+                cancelled_orders.append(str(o.ticket))
+        for p in mt5.positions_get() or []:
+            tick = mt5.symbol_info_tick(p.symbol)
+            if not tick:
+                continue
+            close_type = mt5.ORDER_TYPE_SELL if p.type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_BUY
+            price = tick.bid if p.type == mt5.POSITION_TYPE_BUY else tick.ask
+            res = mt5.order_send(
+                {
+                    "action": mt5.TRADE_ACTION_DEAL,
+                    "symbol": p.symbol,
+                    "volume": p.volume,
+                    "type": close_type,
+                    "position": p.ticket,
+                    "price": price,
+                    "deviation": 50,
+                    "magic": p.magic,
+                    "comment": "EmergencyStop",
+                    "type_time": mt5.ORDER_TIME_GTC,
+                    "type_filling": mt5.ORDER_FILLING_IOC,
+                }
+            )
+            if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+                closed_positions.append(str(p.ticket))
+        return {"cancelledOrders": cancelled_orders, "closedPositions": closed_positions}
 
 
 def print_startup_banner(port: int, token: str, show_token: bool = False) -> None:

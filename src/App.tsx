@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertOctagon,
@@ -58,6 +58,8 @@ interface WorkspacePayload {
   pendingOrders: PendingOrder[];
   closedTrades: ClosedTrade[];
   auditTrail: AuditTrailEntry[];
+  continuousScannerActive?: boolean;
+  scannerTickCount?: number;
 }
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: React.FC<{ className?: string }> }[] = [
@@ -83,6 +85,8 @@ export default function App() {
   const [realModalOpen, setRealModalOpen] = useState(false);
   const [emergencyModalOpen, setEmergencyModalOpen] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const scanLoadingRef = useRef(false);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -101,32 +105,57 @@ export default function App() {
     }
   }, []);
 
-  const fetchMarketScan = useCallback(async () => {
-    setScanLoading(true);
+  const fetchMarketScan = useCallback(async (force = false, silent = false) => {
+    if (scanAbortRef.current) {
+      scanAbortRef.current.abort('SUPERSEDED');
+    }
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+    scanLoadingRef.current = true;
+    if (!silent) {
+      setScanLoading(true);
+    }
     try {
-      const res = await fetch('/api/market/scan');
+      const url = force ? '/api/market/scan?force=1' : '/api/market/scan';
+      const res = await fetch(url, { signal: controller.signal });
       if (!res.ok) {
         setScanError(`Market scan HTTP ${res.status}`);
         return;
       }
       const data = await res.json();
+      if (controller.signal.aborted) return;
       setMarkets(data.markets || []);
       setDataSource(data.dataSource || 'MT5_UNAVAILABLE');
       setScanError(data.dataError || null);
     } catch (err) {
+      if (controller.signal.aborted) {
+        return;
+      }
       setScanError(err instanceof Error ? err.message : 'Market scan request failed');
     } finally {
-      setScanLoading(false);
+      if (scanAbortRef.current === controller) {
+        scanAbortRef.current = null;
+        scanLoadingRef.current = false;
+        if (!silent) {
+          setScanLoading(false);
+        }
+      }
     }
   }, []);
 
   useEffect(() => {
     void fetchWorkspace();
-    void fetchMarketScan();
+    void fetchMarketScan(false, false);
     const timer = setInterval(() => {
-      void fetchWorkspace();
-    }, 10000);
-    return () => clearInterval(timer);
+      if (!scanLoadingRef.current) {
+        void fetchWorkspace();
+        void fetchMarketScan(false, true);
+      }
+    }, 5000);
+    return () => {
+      clearInterval(timer);
+      scanAbortRef.current?.abort('UNMOUNT');
+    };
   }, [fetchWorkspace, fetchMarketScan]);
 
   const handleEnableOfflineSandbox = async (enabled: boolean) => {
@@ -149,7 +178,7 @@ export default function App() {
     setScanLoading(true);
     try {
       await fetch('/api/scanner/run-cycle', { method: 'POST' });
-      await Promise.all([fetchWorkspace(), fetchMarketScan()]);
+      await Promise.all([fetchWorkspace(), fetchMarketScan(true, false)]);
     } finally {
       setScanLoading(false);
     }
@@ -255,7 +284,7 @@ export default function App() {
       body: JSON.stringify(updated),
     });
     if (!res.ok) throw new Error('Failed to update strategy.');
-    await Promise.all([fetchWorkspace(), fetchMarketScan()]);
+    await Promise.all([fetchWorkspace(), fetchMarketScan(true, false)]);
   };
 
   const handleSaveRisk = async (updated: RiskConfig) => {
@@ -536,6 +565,7 @@ export default function App() {
 
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs font-mono text-slate-500">
+              {workspace.continuousScannerActive ? 'Continuous Scanner Active · ' : ''}
               {bridge.status === 'CONNECTED'
                 ? 'MT5 Local Bridge Connected'
                 : dataSource === 'HISTORICAL_SANDBOX_FEED'
@@ -596,7 +626,7 @@ export default function App() {
               dataError={scanError}
               requestedMode={workspace.requestedMode}
               aiEnabledInStrategy={strategy.enableAiConfirmation}
-              onRefreshScan={fetchMarketScan}
+              onRefreshScan={(force) => fetchMarketScan(Boolean(force), false)}
               onEnableOfflineSandbox={handleEnableOfflineSandbox}
               onExecuteSymbol={handleExecuteSymbol}
               onRequestAiReview={handleRequestAiReview}
@@ -635,6 +665,9 @@ export default function App() {
               bridge={bridge}
               account={account}
               onUpdateBridgeUrl={handleUpdateBridgeUrl}
+              onRefreshWorkspace={async () => {
+                await Promise.all([fetchWorkspace(), fetchMarketScan()]);
+              }}
             />
           )}
         </main>

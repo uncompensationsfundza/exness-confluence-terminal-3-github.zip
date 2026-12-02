@@ -80,7 +80,6 @@ export interface RiskConfig {
   maxTickAgeMs: number;
   dailyLossLimitPct: number;
   maxDrawdownPct: number;
-  duplicateCooldownMinutes: number;
   pauseOnConnectionLoss: boolean;
 }
 
@@ -186,15 +185,32 @@ export interface SignalEvaluation {
   snapshot: IndicatorSnapshot;
 }
 
-export interface CooldownStatus {
-  active: boolean;
+export type NonExecutionCategory =
+  | 'EXECUTED'
+  | 'SIGNAL_READY_AUTO_DISARMED'
+  | 'WAITING_NEW_CANDLE'
+  | 'NO_VALID_SETUP'
+  | 'MARKET_DATA_UNAVAILABLE'
+  | 'RISK_OR_MARGIN_REJECTION'
+  | 'DUPLICATE_SIGNAL'
+  | 'EXECUTION_ERROR';
+
+export interface NonExecutionDiagnostic {
+  category: NonExecutionCategory;
+  label: string;
+  detail: string;
+  nextCandleCloseSec?: number | null;
+}
+
+export interface DuplicateSignalStatus {
+  duplicateBlocked: boolean;
   sameBarLocked: boolean;
+  samePositionOpen: boolean;
   symbol: string;
   direction: TradeDirection | 'NONE';
+  timeframe: Timeframe;
   strategySignature: string;
-  remainingMs: number;
-  remainingMinutes: number;
-  expiresAtMs: number | null;
+  closedBarTime: number;
   reason: string;
 }
 
@@ -205,7 +221,7 @@ export interface RiskEvaluation {
   estimatedMargin: number;
   checks: ConfluenceRuleResult[];
   rejectionReason: string | null;
-  cooldownStatus: CooldownStatus;
+  duplicateStatus: DuplicateSignalStatus;
 }
 
 export interface AiAdvisoryResult {
@@ -244,12 +260,14 @@ export interface AuditTrailEntry {
     | 'REJECTED_AI_VETO'
     | 'BLOCKED_MODE_MISMATCH'
     | 'EMERGENCY_STOP'
-    | 'MT5_DATA_ERROR';
+    | 'MT5_DATA_ERROR'
+    | 'EXECUTION_ERROR';
   summary: string;
   exactReason?: string;
+  diagnostic?: NonExecutionDiagnostic;
   conditionsPassed?: string[];
   conditionsFailed?: string[];
-  cooldownStatus?: CooldownStatus;
+  duplicateStatus?: DuplicateSignalStatus;
   lotSize?: number;
   entryPrice?: number;
   stopLoss?: number;
@@ -336,6 +354,21 @@ export interface ClosedTrade {
   accountMode: AccountMode;
 }
 
+export interface BridgeRequestLog {
+  id: string;
+  timestampMs: number;
+  method: 'GET' | 'POST';
+  endpoint: string;
+  symbol?: string;
+  timeframe?: string;
+  attempt: number;
+  maxAttempts: number;
+  durationMs: number;
+  httpStatus: number | null;
+  outcome: 'OK' | 'TIMEOUT' | 'HTTP_ERROR' | 'NETWORK_ERROR' | 'CANCELLED';
+  error: string | null;
+}
+
 export interface BridgeDiagnostics {
   status: 'CONNECTED' | 'DISCONNECTED' | 'AUTH_ERROR' | 'TERMINAL_NOT_FOUND';
   bridgeUrl: string;
@@ -347,7 +380,11 @@ export interface BridgeDiagnostics {
   roundTripMs: number | null;
   mt5TradeAllowed: boolean;
   algoTradingEnabledInMt5: boolean;
+  accountLogin?: number | null;
+  accountServer?: string | null;
+  accountTradeMode?: AccountMode | null;
   lastError: string | null;
+  recentLogs?: BridgeRequestLog[];
 }
 
 export interface BacktestConfig {

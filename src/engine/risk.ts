@@ -2,7 +2,7 @@ import {
   AccountInfo,
   AccountMode,
   ConfluenceRuleResult,
-  CooldownStatus,
+  DuplicateSignalStatus,
   ExnessSymbolSpec,
   OpenPosition,
   RiskConfig,
@@ -36,97 +36,72 @@ export function computeStrategySignature(strategy: StrategyConfig): string {
   ].join(':');
 }
 
-export function formatRemainingDuration(ms: number): string {
-  if (ms <= 0) return '0s';
-  const totalSec = Math.ceil(ms / 1000);
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  if (mins >= 60) {
-    const hrs = Math.floor(mins / 60);
-    const remMins = mins % 60;
-    return `${hrs}h ${remMins}m ${secs}s`;
-  }
-  if (mins > 0) return `${mins}m ${secs}s`;
-  return `${secs}s`;
-}
-
-export function evaluateCooldownStatus(params: {
+/**
+ * Pure duplicate-signal & open-position guard (zero artificial post-trade cooldown timer).
+ * Blocks ONLY if:
+ *  1) An open position already exists on the exact same symbol + direction, OR
+ *  2) An order for the exact same (symbol, direction, timeframe, strategySignature, closedBarTime) was already executed.
+ * As soon as a new timeframe candle closes or an existing position closes, new valid setups are eligible immediately.
+ */
+export function evaluateDuplicateSignalStatus(params: {
   symbol: string;
   direction: TradeDirection | 'NONE';
   timeframe: Timeframe;
   strategySignature: string;
   closedBarTime: number;
-  duplicateCooldownMinutes: number;
+  openPositions: OpenPosition[];
   recentExecutions: DuplicateTrackerEntry[];
-  nowMs?: number;
-}): CooldownStatus {
+}): DuplicateSignalStatus {
   const {
     symbol,
     direction,
     timeframe,
     strategySignature,
     closedBarTime,
-    duplicateCooldownMinutes,
+    openPositions,
     recentExecutions,
   } = params;
-  const nowMs = params.nowMs ?? Date.now();
-  const cooldownMs = Math.max(1, duplicateCooldownMinutes) * 60 * 1000;
 
-  let maxRemainingMs = 0;
-  let expiresAtMs: number | null = null;
+  const samePositionOpen =
+    direction !== 'NONE' &&
+    openPositions.some((p) => p.symbol === symbol && p.direction === direction);
+
   let sameBarLocked = false;
   let matchingDir: TradeDirection | 'NONE' = direction;
 
   for (const ex of recentExecutions) {
-    // Strictly scoped to exact symbol + strategy identity (never blocks unrelated symbols or other strategies)
     if (ex.symbol !== symbol) continue;
     if (ex.strategySignature && ex.strategySignature !== strategySignature) continue;
-
-    // Direction scope: when checking a specific signal (BUY or SELL), only lock that same direction;
-    // when scanning a symbol in WAIT state (direction === 'NONE'), surface any active cooldown on this symbol/strategy.
     const dirMatches = direction === 'NONE' || ex.direction === direction;
     if (!dirMatches) continue;
 
     if (
-      direction !== 'NONE' &&
       ex.closedBarTime === closedBarTime &&
       (!ex.timeframe || ex.timeframe === timeframe)
     ) {
       sameBarLocked = true;
       matchingDir = ex.direction as TradeDirection;
-    }
-
-    const elapsed = nowMs - ex.executedAtMs;
-    if (elapsed >= 0 && elapsed < cooldownMs) {
-      const rem = cooldownMs - elapsed;
-      if (rem > maxRemainingMs) {
-        maxRemainingMs = rem;
-        expiresAtMs = ex.executedAtMs + cooldownMs;
-        matchingDir = ex.direction as TradeDirection;
-      }
+      break;
     }
   }
 
-  const active = sameBarLocked || maxRemainingMs > 0;
-  const remainingMinutes = Number((maxRemainingMs / 60000).toFixed(2));
-  let reason = 'Clear (no active symbol/direction/strategy cooldown)';
-  if (sameBarLocked && maxRemainingMs > 0) {
-    reason = `Same closed candle (${closedBarTime}) already executed and ${duplicateCooldownMinutes}m cooldown active for ${symbol} ${matchingDir} (${formatRemainingDuration(maxRemainingMs)} remaining)`;
+  const duplicateBlocked = samePositionOpen || sameBarLocked;
+  let reason = 'Clear (zero post-trade timer; eligible immediately on valid closed-candle setup)';
+  if (samePositionOpen) {
+    reason = `Duplicate signal prevented: open ${symbol} ${matchingDir} position already active`;
   } else if (sameBarLocked) {
-    reason = `Same closed candle (${closedBarTime}) already executed for ${symbol} ${matchingDir} (${timeframe})`;
-  } else if (maxRemainingMs > 0) {
-    reason = `${duplicateCooldownMinutes}m duplicate cooldown active for ${symbol} ${matchingDir} (${timeframe}): ${formatRemainingDuration(maxRemainingMs)} remaining`;
+    reason = `Duplicate signal prevented: ${symbol} ${matchingDir} (${timeframe}) already executed on closed candle ${closedBarTime}; next signal evaluates on next candle close`;
   }
 
   return {
-    active,
+    duplicateBlocked,
     sameBarLocked,
+    samePositionOpen,
     symbol,
     direction: matchingDir,
+    timeframe,
     strategySignature,
-    remainingMs: maxRemainingMs,
-    remainingMinutes,
-    expiresAtMs,
+    closedBarTime,
     reason,
   };
 }
@@ -343,37 +318,29 @@ export function evaluateRiskAndSize(params: {
     detail: 'Protects against rollover spread spikes and disabled/close-only sessions.',
   });
 
-  // 7. Duplicate-Order & Cooldown Prevention (strictly scoped by symbol + direction + strategySignature)
-  const sameSymbolOpen = openPositions.some(
-    (p) => p.symbol === spec.symbol && (signalEval.signal === 'NONE' || p.direction === signalEval.signal)
-  );
-  const cooldownStatus = evaluateCooldownStatus({
+  // 7. Duplicate-Signal & Open-Position Guard (strictly scoped by symbol + direction + strategySignature + closedBarTime; 0m cooldown timer)
+  const duplicateStatus = evaluateDuplicateSignalStatus({
     symbol: spec.symbol,
     direction: signalEval.signal,
     timeframe: signalEval.timeframe,
     strategySignature,
     closedBarTime: signalEval.snapshot.closedBarTime,
-    duplicateCooldownMinutes: risk.duplicateCooldownMinutes,
+    openPositions,
     recentExecutions,
-    nowMs,
   });
 
   checks.push({
     id: 'DUPLICATE_PREVENTION',
-    label: 'Duplicate-Order & Cooldown Prevention',
+    label: 'Duplicate-Signal & Open-Position Guard',
     category: 'RISK',
-    passed: !sameSymbolOpen && !cooldownStatus.active,
-    required: `No open ${spec.symbol} ${signalEval.signal} or ${risk.duplicateCooldownMinutes}m cooldown`,
-    actual: sameSymbolOpen
+    passed: !duplicateStatus.duplicateBlocked,
+    required: `No open ${spec.symbol} ${signalEval.signal} & no duplicate order on bar ${signalEval.snapshot.closedBarTime}`,
+    actual: duplicateStatus.samePositionOpen
       ? `Open ${spec.symbol} ${signalEval.signal} position exists`
-      : cooldownStatus.active
-        ? cooldownStatus.sameBarLocked && cooldownStatus.remainingMs > 0
-          ? `Same-bar lock + ${formatRemainingDuration(cooldownStatus.remainingMs)} cooldown remaining`
-          : cooldownStatus.sameBarLocked
-            ? `Same closed bar locked (${signalEval.snapshot.closedBarTime})`
-            : `Cooldown active: ${formatRemainingDuration(cooldownStatus.remainingMs)} remaining`
+      : duplicateStatus.sameBarLocked
+        ? `Duplicate signal on closed bar ${signalEval.snapshot.closedBarTime}`
         : 'Clear',
-    detail: cooldownStatus.reason,
+    detail: duplicateStatus.reason,
   });
 
   // 8. Concurrent Positions & Currency Exposure
@@ -449,6 +416,6 @@ export function evaluateRiskAndSize(params: {
     estimatedMargin,
     checks,
     rejectionReason: failed ? `${failed.label}: ${failed.actual}` : null,
-    cooldownStatus,
+    duplicateStatus,
   };
 }

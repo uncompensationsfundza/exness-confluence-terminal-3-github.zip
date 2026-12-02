@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express, { Request, Response } from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import JSZip from 'jszip';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -11,11 +12,13 @@ import {
   AuditTrailEntry,
   BacktestConfig,
   BridgeDiagnostics,
+  BridgeRequestLog,
   Candle,
   ClosedTrade,
-  CooldownStatus,
   DataSourceMode,
+  DuplicateSignalStatus,
   ExnessSymbolSpec,
+  NonExecutionDiagnostic,
   OpenPosition,
   PendingOrder,
   RiskConfig,
@@ -38,7 +41,7 @@ import {
   computeAccountRiskMetrics,
   computeStrategySignature,
   DuplicateTrackerEntry,
-  evaluateCooldownStatus,
+  evaluateDuplicateSignalStatus,
   evaluateRiskAndSize,
 } from './src/engine/risk';
 import { aggregateCandles, parseMt5CsvCandles, runBacktest } from './src/engine/backtest';
@@ -53,6 +56,15 @@ function isPrivateOrMetadataIp(host: string): boolean {
   if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(clean)) return true;
   if (clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) return true;
   return false;
+}
+
+function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
 }
 
 // Validates MT5_BRIDGE_URL: allows local loopback (Windows desktop) OR public HTTPS tunnel (AI Studio Secrets),
@@ -86,38 +98,339 @@ let bridgeUrl = (() => {
   }
 })();
 
+let cachedLocalBridgeToken: string | null = null;
+
+function resolveBridgeToken(): string {
+  const envToken = (process.env.MT5_BRIDGE_TOKEN || '').trim();
+  if (envToken) return envToken;
+  if (cachedLocalBridgeToken) return cachedLocalBridgeToken;
+  if (!isLoopbackUrl(bridgeUrl)) return '';
+
+  const candidates = [
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'ExnessConfluenceTerminal', 'bridge_token.key')
+      : null,
+    process.env.USERPROFILE
+      ? path.join(
+          process.env.USERPROFILE,
+          'AppData',
+          'Local',
+          'ExnessConfluenceTerminal',
+          'bridge_token.key'
+        )
+      : null,
+    path.join(os.homedir(), '.exness_confluence_terminal', 'bridge_token.key'),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const value = fs.readFileSync(candidate, 'utf-8').trim();
+        if (value.length >= 32) {
+          cachedLocalBridgeToken = value;
+          return value;
+        }
+      }
+    } catch {
+      // Ignore unreadable candidate paths
+    }
+  }
+  return '';
+}
+
 function getBridgeHeaders(): Record<string, string> {
-  const token = process.env.MT5_BRIDGE_TOKEN || '';
   return {
     'Content-Type': 'application/json',
-    'X-Bridge-Token': token,
+    'X-Bridge-Token': resolveBridgeToken(),
   };
+}
+
+class BridgeRequestError extends Error {
+  readonly code: 'TIMEOUT' | 'HTTP_ERROR' | 'NETWORK_ERROR' | 'CANCELLED';
+  readonly endpoint: string;
+  readonly httpStatus: number | null;
+  readonly durationMs: number;
+
+  constructor(params: {
+    message: string;
+    code: 'TIMEOUT' | 'HTTP_ERROR' | 'NETWORK_ERROR' | 'CANCELLED';
+    endpoint: string;
+    httpStatus: number | null;
+    durationMs: number;
+  }) {
+    super(params.message);
+    this.name = 'BridgeRequestError';
+    this.code = params.code;
+    this.endpoint = params.endpoint;
+    this.httpStatus = params.httpStatus;
+    this.durationMs = params.durationMs;
+  }
+}
+
+const bridgeRequestLogs: BridgeRequestLog[] = [];
+
+function recordBridgeLog(entry: Omit<BridgeRequestLog, 'id' | 'timestampMs'>) {
+  const full: BridgeRequestLog = {
+    id: `brg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestampMs: Date.now(),
+    ...entry,
+  };
+  bridgeRequestLogs.unshift(full);
+  if (bridgeRequestLogs.length > 150) {
+    bridgeRequestLogs.length = 150;
+  }
+
+  const symInfo = full.symbol
+    ? ` symbol=${full.symbol}${full.timeframe ? ` tf=${full.timeframe}` : ''}`
+    : '';
+  const line = `[MT5-BRIDGE] ${full.method} ${full.endpoint}${symInfo} attempt=${full.attempt}/${full.maxAttempts} duration=${full.durationMs}ms status=${full.httpStatus ?? 'NONE'} outcome=${full.outcome}${full.error ? ` error="${full.error}"` : ''}`;
+  if (full.outcome !== 'OK') {
+    console.warn(line);
+  } else if (full.durationMs >= 1000) {
+    console.log(line);
+  }
+}
+
+function extractBridgeErrorDetail(rawText: string): string {
+  if (!rawText) return '';
+  try {
+    const parsed = JSON.parse(rawText) as { detail?: unknown; error?: unknown; message?: unknown };
+    if (typeof parsed.detail === 'string') return parsed.detail;
+    if (typeof parsed.error === 'string') return parsed.error;
+    if (typeof parsed.message === 'string') return parsed.message;
+  } catch {
+    // Not JSON
+  }
+  return rawText.slice(0, 300);
+}
+
+interface FetchBridgeOptions {
+  signal?: AbortSignal;
+  retries?: number;
+  symbol?: string;
+  timeframe?: string;
 }
 
 async function fetchFromBridge<T>(
   endpoint: string,
   init?: RequestInit,
-  timeoutMs = 15000
+  timeoutMs = 15000,
+  options?: FetchBridgeOptions
 ): Promise<T> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(`${bridgeUrl}${endpoint}`, {
-      ...init,
-      headers: {
-        ...getBridgeHeaders(),
-        ...(init?.headers || {}),
-      },
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`Bridge HTTP ${res.status}: ${text}`);
+  const method = ((init?.method || 'GET').toUpperCase() === 'POST' ? 'POST' : 'GET') as
+    | 'GET'
+    | 'POST';
+  const maxAttempts = method === 'GET' ? 1 + Math.max(0, options?.retries ?? 1) : 1;
+
+  let lastErr: BridgeRequestError | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (options?.signal?.aborted) {
+      const cancelErr = new BridgeRequestError({
+        message: `Request cancelled before calling ${method} ${endpoint}`,
+        code: 'CANCELLED',
+        endpoint,
+        httpStatus: null,
+        durationMs: 0,
+      });
+      recordBridgeLog({
+        method,
+        endpoint,
+        symbol: options?.symbol,
+        timeframe: options?.timeframe,
+        attempt,
+        maxAttempts,
+        durationMs: 0,
+        httpStatus: null,
+        outcome: 'CANCELLED',
+        error: cancelErr.message,
+      });
+      throw cancelErr;
     }
-    return (await res.json()) as T;
-  } finally {
-    clearTimeout(timeout);
+
+    const controller = new AbortController();
+    let timedOut = false;
+    let callerCancelled = false;
+
+    const onCallerAbort = () => {
+      callerCancelled = true;
+      controller.abort('CALLER_ABORT');
+    };
+    options?.signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      controller.abort('TIMEOUT');
+    }, timeoutMs);
+
+    const start = Date.now();
+    try {
+      const res = await fetch(`${bridgeUrl}${endpoint}`, {
+        ...init,
+        headers: {
+          ...getBridgeHeaders(),
+          ...(init?.headers || {}),
+        },
+        signal: controller.signal,
+      });
+      const durationMs = Date.now() - start;
+
+      if (!res.ok) {
+        const text = await res.text();
+        const detail = extractBridgeErrorDetail(text) || `HTTP ${res.status}`;
+        const msg = `Bridge HTTP ${res.status} on ${endpoint}: ${detail}`;
+        recordBridgeLog({
+          method,
+          endpoint,
+          symbol: options?.symbol,
+          timeframe: options?.timeframe,
+          attempt,
+          maxAttempts,
+          durationMs,
+          httpStatus: res.status,
+          outcome: 'HTTP_ERROR',
+          error: detail,
+        });
+        lastErr = new BridgeRequestError({
+          message: msg,
+          code: 'HTTP_ERROR',
+          endpoint,
+          httpStatus: res.status,
+          durationMs,
+        });
+        const retryableHttp = res.status === 502 || res.status === 503 || res.status === 504;
+        if (retryableHttp && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 300 * attempt));
+          continue;
+        }
+        throw lastErr;
+      }
+
+      const data = (await res.json()) as T;
+      recordBridgeLog({
+        method,
+        endpoint,
+        symbol: options?.symbol,
+        timeframe: options?.timeframe,
+        attempt,
+        maxAttempts,
+        durationMs,
+        httpStatus: res.status,
+        outcome: 'OK',
+        error: null,
+      });
+      return data;
+    } catch (err) {
+      if (err instanceof BridgeRequestError) {
+        throw err;
+      }
+      const durationMs = Date.now() - start;
+      if (callerCancelled || options?.signal?.aborted) {
+        const cancelErr = new BridgeRequestError({
+          message: `Request cancelled during ${method} ${endpoint}${options?.symbol ? ` (${options.symbol})` : ''}`,
+          code: 'CANCELLED',
+          endpoint,
+          httpStatus: null,
+          durationMs,
+        });
+        recordBridgeLog({
+          method,
+          endpoint,
+          symbol: options?.symbol,
+          timeframe: options?.timeframe,
+          attempt,
+          maxAttempts,
+          durationMs,
+          httpStatus: null,
+          outcome: 'CANCELLED',
+          error: cancelErr.message,
+        });
+        throw cancelErr;
+      }
+
+      const isTimeout =
+        timedOut ||
+        (err instanceof Error &&
+          (err.name === 'AbortError' || err.message.toLowerCase().includes('aborted')));
+      const symContext = options?.symbol
+        ? ` for ${options.symbol}${options.timeframe ? ` (${options.timeframe})` : ''}`
+        : '';
+
+      if (isTimeout) {
+        const timeoutErr = new BridgeRequestError({
+          message: `MT5 bridge timeout after ${timeoutMs}ms calling ${method} ${endpoint}${symContext} (attempt ${attempt}/${maxAttempts})`,
+          code: 'TIMEOUT',
+          endpoint,
+          httpStatus: null,
+          durationMs,
+        });
+        recordBridgeLog({
+          method,
+          endpoint,
+          symbol: options?.symbol,
+          timeframe: options?.timeframe,
+          attempt,
+          maxAttempts,
+          durationMs,
+          httpStatus: null,
+          outcome: 'TIMEOUT',
+          error: timeoutErr.message,
+        });
+        lastErr = timeoutErr;
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 300 * attempt));
+          continue;
+        }
+        throw timeoutErr;
+      }
+
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const causeCode =
+        err && typeof err === 'object' && 'cause' in err && err.cause && typeof err.cause === 'object' && 'code' in err.cause
+          ? String((err.cause as { code?: unknown }).code || '')
+          : '';
+      const netMsg = `Bridge connection error on ${method} ${endpoint}${symContext}: ${rawMsg}${causeCode ? ` [${causeCode}]` : ''}`;
+      const netErr = new BridgeRequestError({
+        message: netMsg,
+        code: 'NETWORK_ERROR',
+        endpoint,
+        httpStatus: null,
+        durationMs,
+      });
+      recordBridgeLog({
+        method,
+        endpoint,
+        symbol: options?.symbol,
+        timeframe: options?.timeframe,
+        attempt,
+        maxAttempts,
+        durationMs,
+        httpStatus: null,
+        outcome: 'NETWORK_ERROR',
+        error: netMsg,
+      });
+      lastErr = netErr;
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 300 * attempt));
+        continue;
+      }
+      throw netErr;
+    } finally {
+      clearTimeout(timeout);
+      options?.signal?.removeEventListener('abort', onCallerAbort);
+    }
   }
+
+  throw (
+    lastErr ||
+    new BridgeRequestError({
+      message: `MT5 bridge request failed on ${method} ${endpoint}`,
+      code: 'NETWORK_ERROR',
+      endpoint,
+      httpStatus: null,
+      durationMs: 0,
+    })
+  );
 }
 
 // Workstation persistent runtime state
@@ -193,7 +506,11 @@ const state: WorkstationState = {
     roundTripMs: null,
     mt5TradeAllowed: false,
     algoTradingEnabledInMt5: false,
+    accountLogin: null,
+    accountServer: null,
+    accountTradeMode: null,
     lastError: 'Local MT5 bridge not detected on 127.0.0.1:8765.',
+    recentLogs: [],
   },
 };
 
@@ -204,56 +521,121 @@ function pushAudit(entry: AuditTrailEntry) {
   }
 }
 
-async function refreshBridgeHealth(): Promise<BridgeDiagnostics> {
-  const start = Date.now();
-  try {
-    const data = await fetchFromBridge<{
-      status: string;
-      terminalConnected: boolean;
-      terminalPath: string;
-      terminalBuild: number;
-      mt5TradeAllowed: boolean;
-      algoTradingEnabledInMt5: boolean;
-      accountTradeMode: AccountMode;
-    }>('/health', undefined, 4000);
+let inFlightHealthPromise: Promise<BridgeDiagnostics> | null = null;
+let activeMarketScanCount = 0;
 
-    state.bridge = {
-      status: 'CONNECTED',
-      bridgeUrl,
-      dataSource: 'MT5_LOCAL_BRIDGE',
-      terminalConnected: data.terminalConnected,
-      terminalPath: data.terminalPath,
-      terminalBuild: data.terminalBuild,
-      lastHeartbeatMs: Date.now(),
-      roundTripMs: Date.now() - start,
-      mt5TradeAllowed: data.mt5TradeAllowed,
-      algoTradingEnabledInMt5: data.algoTradingEnabledInMt5,
-      lastError: null,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Bridge unreachable';
-    const offlineSource: DataSourceMode =
-      state.allowOfflineSandbox && state.requestedMode === 'DEMO'
-        ? 'HISTORICAL_SANDBOX_FEED'
-        : 'MT5_UNAVAILABLE';
-    state.bridge = {
-      status: message.includes('401') ? 'AUTH_ERROR' : 'DISCONNECTED',
-      bridgeUrl,
-      dataSource: offlineSource,
-      terminalConnected: false,
-      terminalPath: null,
-      terminalBuild: null,
-      lastHeartbeatMs: state.bridge.lastHeartbeatMs,
-      roundTripMs: null,
-      mt5TradeAllowed: false,
-      algoTradingEnabledInMt5: false,
-      lastError: message,
-    };
-  }
-  return state.bridge;
+function withLatestBridgeLogs(diag: BridgeDiagnostics): BridgeDiagnostics {
+  return {
+    ...diag,
+    recentLogs: bridgeRequestLogs.slice(0, 40),
+  };
 }
 
-async function getActiveAccount(): Promise<AccountInfo> {
+async function refreshBridgeHealth(): Promise<BridgeDiagnostics> {
+  if (inFlightHealthPromise) {
+    return inFlightHealthPromise;
+  }
+
+  inFlightHealthPromise = (async () => {
+    const start = Date.now();
+    try {
+      const data = await fetchFromBridge<{
+        status: string;
+        terminalConnected: boolean;
+        terminalPath: string;
+        terminalBuild: number;
+        mt5TradeAllowed: boolean;
+        algoTradingEnabledInMt5: boolean;
+        accountLogin?: number;
+        accountServer?: string;
+        accountTradeMode: AccountMode;
+      }>('/health', undefined, 8000, { retries: 1 });
+
+      state.bridge = withLatestBridgeLogs({
+        status: 'CONNECTED',
+        bridgeUrl,
+        dataSource: data.terminalConnected ? 'MT5_LOCAL_BRIDGE' : 'MT5_UNAVAILABLE',
+        terminalConnected: Boolean(data.terminalConnected),
+        terminalPath: data.terminalPath,
+        terminalBuild: data.terminalBuild,
+        lastHeartbeatMs: Date.now(),
+        roundTripMs: Date.now() - start,
+        mt5TradeAllowed: Boolean(data.mt5TradeAllowed),
+        algoTradingEnabledInMt5: Boolean(data.algoTradingEnabledInMt5),
+        accountLogin: data.accountLogin ?? state.bridge.accountLogin ?? null,
+        accountServer: data.accountServer ?? state.bridge.accountServer ?? null,
+        accountTradeMode: data.accountTradeMode ?? state.bridge.accountTradeMode ?? null,
+        lastError: null,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Bridge unreachable';
+      const isAuth =
+        (err instanceof BridgeRequestError && (err.httpStatus === 401 || err.httpStatus === 403)) ||
+        message.includes('HTTP 401');
+      const offlineSource: DataSourceMode =
+        state.allowOfflineSandbox && state.requestedMode === 'DEMO'
+          ? 'HISTORICAL_SANDBOX_FEED'
+          : 'MT5_UNAVAILABLE';
+      state.bridge = withLatestBridgeLogs({
+        status: isAuth ? 'AUTH_ERROR' : 'DISCONNECTED',
+        bridgeUrl,
+        dataSource: offlineSource,
+        terminalConnected: false,
+        terminalPath: null,
+        terminalBuild: null,
+        lastHeartbeatMs: state.bridge.lastHeartbeatMs,
+        roundTripMs: null,
+        mt5TradeAllowed: false,
+        algoTradingEnabledInMt5: false,
+        accountLogin: null,
+        accountServer: null,
+        accountTradeMode: null,
+        lastError: message,
+      });
+    } finally {
+      inFlightHealthPromise = null;
+    }
+    return state.bridge;
+  })();
+
+  return inFlightHealthPromise;
+}
+
+async function verifyBridgeConnectivityAndAccount(): Promise<{
+  connected: boolean;
+  account: AccountInfo | null;
+}> {
+  const bridge = await refreshBridgeHealth();
+  if (bridge.status !== 'CONNECTED') {
+    return { connected: false, account: null };
+  }
+
+  try {
+    const account = await getActiveAccount();
+    state.bridge.accountLogin = account.login;
+    state.bridge.accountServer = account.server;
+    state.bridge.accountTradeMode = account.tradeMode;
+
+    if (state.requestedMode === 'REAL' && account.tradeMode !== 'REAL') {
+      throw new Error(
+        `Safety block: App is in REAL mode, but MT5 terminal is logged into ${account.tradeMode} account #${account.login} (${account.server}).`
+      );
+    }
+
+    return { connected: true, account };
+  } catch (err) {
+    const msg =
+      err instanceof Error
+        ? err.message
+        : 'MT5 bridge /health succeeded, but active Exness account verification failed.';
+    state.bridge.dataSource = 'MT5_DATA_ERROR';
+    state.bridge.lastError = msg;
+    state.bridge = withLatestBridgeLogs(state.bridge);
+    throw new Error(msg);
+  }
+}
+
+async function getActiveAccount(allowCachedFallback = false): Promise<AccountInfo> {
   if (state.bridge.status === 'CONNECTED') {
     try {
       const mt5Acc = await fetchFromBridge<
@@ -261,7 +643,7 @@ async function getActiveAccount(): Promise<AccountInfo> {
           AccountInfo,
           'dailyStartEquity' | 'highWaterEquity' | 'dailyPnl' | 'dailyPnlPct' | 'drawdownPct'
         >
-      >('/account', undefined, 6000);
+      >('/account', undefined, 8000, { retries: 1 });
 
       const utcDate = new Date().toISOString().slice(0, 10);
       const acctKey = `${mt5Acc.login}:${mt5Acc.server}`;
@@ -293,7 +675,7 @@ async function getActiveAccount(): Promise<AccountInfo> {
       lastKnownLiveAccount = resolved;
       return resolved;
     } catch (err) {
-      if (lastKnownLiveAccount) {
+      if (allowCachedFallback && lastKnownLiveAccount) {
         return lastKnownLiveAccount;
       }
       throw new Error(
@@ -368,24 +750,36 @@ async function getMarketUniverse(): Promise<{
   dataSource: DataSourceMode;
 }> {
   if (state.bridge.status === 'CONNECTED') {
-    let res: { symbols: ExnessSymbolSpec[]; bridgeFetchedAtMs?: number };
+    let res: {
+      symbols: ExnessSymbolSpec[];
+      bridgeFetchedAtMs?: number;
+      accountLogin?: number;
+      accountServer?: string;
+      accountTradeMode?: AccountMode;
+    };
     try {
       res = await fetchFromBridge<{
         symbols: ExnessSymbolSpec[];
         bridgeFetchedAtMs?: number;
-      }>('/symbols?limit=80', undefined, 15000);
+        accountLogin?: number;
+        accountServer?: string;
+        accountTradeMode?: AccountMode;
+      }>('/symbols?limit=40', undefined, 25000, { retries: 1 });
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'MT5 bridge /symbols retrieval failed';
       state.bridge.dataSource = 'MT5_DATA_ERROR';
       state.bridge.lastError = message;
+      state.bridge = withLatestBridgeLogs(state.bridge);
       throw new Error(message);
     }
     if (!res.symbols || res.symbols.length === 0) {
+      const msg =
+        'MT5 bridge connected, but /symbols returned 0 tradable symbols with live bid/ask quotes. Add symbols to Market Watch in Exness MT5.';
       state.bridge.dataSource = 'MT5_DATA_ERROR';
-      state.bridge.lastError =
-        'MT5 bridge connected, but /symbols returned 0 tradable symbols with live bid/ask quotes.';
-      throw new Error(state.bridge.lastError);
+      state.bridge.lastError = msg;
+      state.bridge = withLatestBridgeLogs(state.bridge);
+      throw new Error(msg);
     }
     const nowMs = Date.now();
     const validSpecs = res.symbols.filter(
@@ -397,20 +791,27 @@ async function getMarketUniverse(): Promise<{
         (s.tickTimestampMs > 0 || (s.bridgeFetchedAtMs ?? 0) > 0)
     );
     if (validSpecs.length === 0) {
+      const msg = 'MT5 /symbols returned quotes with invalid bid/ask or timestamps.';
       state.bridge.dataSource = 'MT5_DATA_ERROR';
-      state.bridge.lastError = 'MT5 /symbols returned quotes with invalid bid/ask or timestamps.';
-      throw new Error(state.bridge.lastError);
+      state.bridge.lastError = msg;
+      state.bridge = withLatestBridgeLogs(state.bridge);
+      throw new Error(msg);
     }
     for (const spec of validSpecs) {
       if (!spec.bridgeFetchedAtMs) spec.bridgeFetchedAtMs = res.bridgeFetchedAtMs ?? nowMs;
     }
+    if (res.accountLogin) state.bridge.accountLogin = res.accountLogin;
+    if (res.accountServer) state.bridge.accountServer = res.accountServer;
+    if (res.accountTradeMode) state.bridge.accountTradeMode = res.accountTradeMode;
     state.bridge.dataSource = 'MT5_LOCAL_BRIDGE';
     state.bridge.lastError = null;
+    state.bridge = withLatestBridgeLogs(state.bridge);
     return { specs: validSpecs, dataSource: 'MT5_LOCAL_BRIDGE' };
   }
 
   if (state.allowOfflineSandbox && state.requestedMode === 'DEMO') {
     state.bridge.dataSource = 'HISTORICAL_SANDBOX_FEED';
+    state.bridge = withLatestBridgeLogs(state.bridge);
     return {
       specs: buildSandboxSymbolSpecs(Date.now()),
       dataSource: 'HISTORICAL_SANDBOX_FEED',
@@ -418,24 +819,176 @@ async function getMarketUniverse(): Promise<{
   }
 
   state.bridge.dataSource = 'MT5_UNAVAILABLE';
+  state.bridge = withLatestBridgeLogs(state.bridge);
   throw new Error(
     state.bridge.lastError ||
       'Live MT5 bridge is disconnected. Connect MT5 bridge or explicitly enable Offline Sandbox Demo.'
   );
 }
 
+interface CachedCandleSeries {
+  utcBucket: number;
+  latestClosedTime: number;
+  fetchedAtMs: number;
+  candles: Candle[];
+}
+
+const candleSeriesCache = new Map<string, CachedCandleSeries>();
+// Tracks latest closed bar time already evaluated per (symbol, timeframe, strategySignature)
+// to cleanly distinguish initial "No valid strategy setup" vs subsequent "Waiting for a new timeframe candle".
+const evaluatedClosedBarByKey = new Map<string, number>();
+
+function getTimeframeBucket(tf: Timeframe, nowSec = Math.floor(Date.now() / 1000)): number {
+  const tfSec = timeframeToSeconds(tf);
+  return Math.floor(nowSec / tfSec);
+}
+
+function getNextCandleCloseTime(tf: Timeframe, nowSec = Math.floor(Date.now() / 1000)): number {
+  const tfSec = timeframeToSeconds(tf);
+  return (Math.floor(nowSec / tfSec) + 1) * tfSec;
+}
+
+function buildDiagnosticForSetup(params: {
+  evaluation: SignalEvaluation;
+  conditionsFailed: string[];
+  duplicateStatus: DuplicateSignalStatus;
+  priorEvaluatedClosedBarTime?: number;
+  riskEval?: ReturnType<typeof evaluateRiskAndSize>;
+  autoTradeArmed: boolean;
+  emergencyStopped: boolean;
+}): NonExecutionDiagnostic {
+  const {
+    evaluation,
+    conditionsFailed,
+    duplicateStatus,
+    priorEvaluatedClosedBarTime,
+    riskEval,
+    autoTradeArmed,
+    emergencyStopped,
+  } = params;
+  const tf = evaluation.timeframe;
+  const nextCloseSec = getNextCandleCloseTime(tf);
+  const nextCloseUtc = new Date(nextCloseSec * 1000).toISOString().slice(11, 16);
+  const closedBarUtc = new Date(evaluation.snapshot.closedBarTime * 1000)
+    .toISOString()
+    .slice(11, 16);
+
+  if (evaluation.signal === 'NONE') {
+    if (duplicateStatus.duplicateBlocked) {
+      return {
+        category: 'DUPLICATE_SIGNAL',
+        label: 'Duplicate signal',
+        detail: `${duplicateStatus.reason}. Next bar closes ${nextCloseUtc} UTC.`,
+        nextCandleCloseSec: nextCloseSec,
+      };
+    }
+
+    const alreadyEvaluatedThisClosedBar =
+      priorEvaluatedClosedBarTime !== undefined &&
+      priorEvaluatedClosedBarTime === evaluation.snapshot.closedBarTime;
+
+    if (alreadyEvaluatedThisClosedBar) {
+      return {
+        category: 'WAITING_NEW_CANDLE',
+        label: 'Waiting for a new timeframe candle',
+        detail: `Waiting for ${tf} candle close at ${nextCloseUtc} UTC; closed bar ${closedBarUtc} UTC had no valid setup (${conditionsFailed.slice(0, 2).join('; ')}).`,
+        nextCandleCloseSec: nextCloseSec,
+      };
+    }
+
+    return {
+      category: 'NO_VALID_SETUP',
+      label: 'No valid strategy setup',
+      detail: `Closed ${tf} bar (${closedBarUtc} UTC) failed ${conditionsFailed.length} rule(s): ${conditionsFailed.join('; ')}`,
+      nextCandleCloseSec: nextCloseSec,
+    };
+  }
+
+  if (riskEval && !riskEval.approved) {
+    if (riskEval.duplicateStatus.duplicateBlocked) {
+      return {
+        category: 'DUPLICATE_SIGNAL',
+        label: 'Duplicate signal',
+        detail: riskEval.duplicateStatus.reason,
+        nextCandleCloseSec: nextCloseSec,
+      };
+    }
+    const failedIds = new Set(riskEval.checks.filter((c) => !c.passed).map((c) => c.id));
+    if (failedIds.has('STALE_PRICE_CHECK') || failedIds.has('BRIDGE_HEARTBEAT')) {
+      return {
+        category: 'MARKET_DATA_UNAVAILABLE',
+        label: 'Market data unavailable',
+        detail: riskEval.rejectionReason || 'Market quote stale or MT5 bridge unavailable.',
+        nextCandleCloseSec: nextCloseSec,
+      };
+    }
+    return {
+      category: 'RISK_OR_MARGIN_REJECTION',
+      label: 'Risk or margin rejection',
+      detail: riskEval.rejectionReason || 'Rejected by risk or margin safeguard.',
+      nextCandleCloseSec: nextCloseSec,
+    };
+  }
+
+  if (emergencyStopped) {
+    return {
+      category: 'RISK_OR_MARGIN_REJECTION',
+      label: 'Risk or margin rejection',
+      detail: 'Emergency Stop is engaged; all autonomous entries halted.',
+      nextCandleCloseSec: nextCloseSec,
+    };
+  }
+
+  if (!autoTradeArmed) {
+    return {
+      category: 'SIGNAL_READY_AUTO_DISARMED',
+      label: 'Valid setup ready (Auto-Trade disarmed)',
+      detail: `${evaluation.signal} setup confirmed on ${tf} bar ${closedBarUtc} UTC; enable Auto-Trade or execute manually.`,
+      nextCandleCloseSec: nextCloseSec,
+    };
+  }
+
+  return {
+    category: 'EXECUTED',
+    label: 'Executed',
+    detail: `Confirmed ${evaluation.signal} setup on closed ${tf} bar ${closedBarUtc} UTC.`,
+    nextCandleCloseSec: nextCloseSec,
+  };
+}
+
 async function getSymbolCandles(
   symbol: string,
   tf: Timeframe,
   count: number,
-  expectedDataSource: DataSourceMode
+  expectedDataSource: DataSourceMode,
+  signal?: AbortSignal,
+  forceRefresh = false
 ): Promise<Candle[]> {
   if (expectedDataSource === 'MT5_LOCAL_BRIDGE') {
-    const res = await fetchFromBridge<{ candles: Candle[] }>(
-      `/candles/${encodeURIComponent(symbol)}?timeframe=${tf}&count=${count}`,
-      undefined,
-      15000
-    );
+    const tfSec = timeframeToSeconds(tf);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const utcBucket = getTimeframeBucket(tf, nowSec);
+    const cacheKey = `${expectedDataSource}:${symbol}:${tf}:${count}`;
+    const cached = candleSeriesCache.get(cacheKey);
+
+    if (!forceRefresh && cached && cached.candles.length > 0) {
+      if (cached.utcBucket === utcBucket) {
+        return cached.candles;
+      }
+    }
+
+    const endpoint = `/candles/${encodeURIComponent(symbol)}?timeframe=${tf}&count=${count}`;
+    const res = await fetchFromBridge<{
+      candles: Candle[];
+      visible?: boolean;
+      accountLogin?: number;
+      accountServer?: string;
+    }>(endpoint, undefined, 25000, {
+      retries: 1,
+      signal,
+      symbol,
+      timeframe: tf,
+    });
     if (!res.candles || res.candles.length === 0) {
       throw new Error(`MT5 bridge returned empty ${tf} candles for ${symbol}`);
     }
@@ -443,6 +996,22 @@ async function getSymbolCandles(
     if (!Number.isFinite(latest.close) || latest.time <= 0) {
       throw new Error(`MT5 bridge returned invalid ${tf} candle data for ${symbol}`);
     }
+
+    const closedBars = res.candles.filter((c) => c.isClosed);
+    const latestClosedTime = closedBars[closedBars.length - 1]?.time ?? 0;
+    const elapsedInBucketSec = nowSec - utcBucket * tfSec;
+    const waitingBrokerCloseFinalization =
+      cached &&
+      cached.utcBucket < utcBucket &&
+      latestClosedTime <= cached.latestClosedTime &&
+      elapsedInBucketSec < 8;
+
+    candleSeriesCache.set(cacheKey, {
+      utcBucket: waitingBrokerCloseFinalization ? cached.utcBucket : utcBucket,
+      latestClosedTime,
+      fetchedAtMs: Date.now(),
+      candles: res.candles,
+    });
     return res.candles;
   }
 
@@ -450,27 +1019,49 @@ async function getSymbolCandles(
     return generateSandboxCandles(symbol, tf, count, Math.floor(Date.now() / 1000));
   }
 
-  throw new Error(`Cannot load candles for ${symbol}: data source is ${expectedDataSource}`);
+  throw new Error(`Cannot load candles for ${symbol} (${tf}): data source is ${expectedDataSource}`);
 }
 
 async function evaluateSymbolSetup(
   spec: ExnessSymbolSpec,
-  dataSource: DataSourceMode
+  dataSource: DataSourceMode,
+  signal?: AbortSignal,
+  forceRefresh = false
 ): Promise<{
   evaluation: SignalEvaluation;
   execCandles: Candle[];
 }> {
-  const [execCandles, htfCandles, h1Candles, d1Candles] = await Promise.all([
-    getSymbolCandles(spec.symbol, state.strategy.executionTimeframe, 280, dataSource),
-    getSymbolCandles(spec.symbol, state.strategy.contextTimeframe, 240, dataSource),
-    state.strategy.executionTimeframe === 'H1'
-      ? Promise.resolve([] as Candle[])
-      : getSymbolCandles(spec.symbol, 'H1', 120, dataSource),
-    getSymbolCandles(spec.symbol, 'D1', 60, dataSource),
-  ]);
+  const execTf = state.strategy.executionTimeframe;
+  const contextTf = state.strategy.contextTimeframe;
 
-  const resolvedH1 =
-    state.strategy.executionTimeframe === 'H1' ? execCandles : h1Candles;
+  // Fetch timeframes sequentially per symbol, reusing cached closed candles unless a new timeframe bar closed or forceRefresh is true
+  const execCandles = await getSymbolCandles(
+    spec.symbol,
+    execTf,
+    280,
+    dataSource,
+    signal,
+    forceRefresh
+  );
+
+  const htfCandles =
+    contextTf === execTf
+      ? execCandles
+      : await getSymbolCandles(spec.symbol, contextTf, 240, dataSource, signal, forceRefresh);
+
+  const h1Candles =
+    execTf === 'H1'
+      ? execCandles
+      : contextTf === 'H1'
+        ? htfCandles
+        : await getSymbolCandles(spec.symbol, 'H1', 120, dataSource, signal, forceRefresh);
+
+  const d1Candles =
+    execTf === 'D1'
+      ? execCandles
+      : contextTf === 'D1'
+        ? htfCandles
+        : await getSymbolCandles(spec.symbol, 'D1', 60, dataSource, signal, forceRefresh);
 
   // Strictly pick latest CLOSED candle
   let evalIdx = execCandles.length - 1;
@@ -483,7 +1074,7 @@ async function evaluateSymbolSetup(
     execCandles,
     evalIdx,
     htfCandles,
-    h1Candles: resolvedH1,
+    h1Candles,
     d1Candles,
     config: state.strategy,
     nowMs: Date.now(),
@@ -645,16 +1236,23 @@ async function executeTradeWithGuardrails(params: {
 
   // 1. Deterministic Confluence Gate (AI cannot force a trade if strategy fails)
   if (signalEval.signal === 'NONE') {
-    const cooldownStatus = evaluateCooldownStatus({
+    const duplicateStatus = evaluateDuplicateSignalStatus({
       symbol: spec.symbol,
       direction: 'NONE',
       timeframe: signalEval.timeframe,
       strategySignature,
       closedBarTime: signalEval.snapshot.closedBarTime,
-      duplicateCooldownMinutes: state.risk.duplicateCooldownMinutes,
+      openPositions,
       recentExecutions: state.recentExecutions,
     });
-    const exactReason = `WAIT: ${conditionsFailed.length} strategy rule(s) failed [${conditionsFailed.join('; ')}]${cooldownStatus.active ? ` · ${cooldownStatus.reason}` : ''}`;
+    const diagnostic = buildDiagnosticForSetup({
+      evaluation: signalEval,
+      conditionsFailed,
+      duplicateStatus,
+      autoTradeArmed: state.autoTradeArmed,
+      emergencyStopped: state.emergencyStopped,
+    });
+    const exactReason = diagnostic.detail;
     const audit: AuditTrailEntry = {
       id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       timestamp: Date.now(),
@@ -670,9 +1268,10 @@ async function executeTradeWithGuardrails(params: {
       decision: 'REJECTED_STRATEGY',
       summary: `Strategy confluence incomplete (${signalEval.passedCount}/${signalEval.totalRules} rules passed).`,
       exactReason,
+      diagnostic,
       conditionsPassed,
       conditionsFailed,
-      cooldownStatus,
+      duplicateStatus,
       rules: signalEval.rules,
       riskChecks: [],
     };
@@ -704,9 +1303,15 @@ async function executeTradeWithGuardrails(params: {
     const isModeMismatch = riskEval.checks.some(
       (c) => c.id === 'ACCOUNT_MODE_GUARD' && !c.passed
     );
-    const exactReason = riskEval.cooldownStatus.active
-      ? riskEval.cooldownStatus.reason
-      : riskEval.rejectionReason || 'Risk guardrail rejected execution.';
+    const diagnostic = buildDiagnosticForSetup({
+      evaluation: signalEval,
+      conditionsFailed,
+      duplicateStatus: riskEval.duplicateStatus,
+      riskEval,
+      autoTradeArmed: state.autoTradeArmed,
+      emergencyStopped: state.emergencyStopped,
+    });
+    const exactReason = diagnostic.detail;
     const audit: AuditTrailEntry = {
       id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       timestamp: Date.now(),
@@ -722,9 +1327,10 @@ async function executeTradeWithGuardrails(params: {
       decision: isModeMismatch ? 'BLOCKED_MODE_MISMATCH' : 'REJECTED_RISK',
       summary: exactReason,
       exactReason,
+      diagnostic,
       conditionsPassed,
       conditionsFailed,
-      cooldownStatus: riskEval.cooldownStatus,
+      duplicateStatus: riskEval.duplicateStatus,
       lotSize: riskEval.lotSize,
       entryPrice: signalEval.entryPrice ?? undefined,
       stopLoss: signalEval.stopLoss ?? undefined,
@@ -757,9 +1363,14 @@ async function executeTradeWithGuardrails(params: {
         decision: 'REJECTED_AI_VETO',
         summary: exactReason,
         exactReason,
+        diagnostic: {
+          category: 'NO_VALID_SETUP',
+          label: 'No valid strategy setup',
+          detail: exactReason,
+        },
         conditionsPassed,
         conditionsFailed,
-        cooldownStatus: riskEval.cooldownStatus,
+        duplicateStatus: riskEval.duplicateStatus,
         lotSize: riskEval.lotSize,
         entryPrice: signalEval.entryPrice ?? undefined,
         stopLoss: signalEval.stopLoss ?? undefined,
@@ -791,9 +1402,14 @@ async function executeTradeWithGuardrails(params: {
       decision: 'BLOCKED_MODE_MISMATCH',
       summary: exactReason,
       exactReason,
+      diagnostic: {
+        category: 'MARKET_DATA_UNAVAILABLE',
+        label: 'Market data unavailable',
+        detail: exactReason,
+      },
       conditionsPassed,
       conditionsFailed,
-      cooldownStatus: riskEval.cooldownStatus,
+      duplicateStatus: riskEval.duplicateStatus,
       rules: signalEval.rules,
       riskChecks: riskEval.checks,
       aiAdvisory,
@@ -802,34 +1418,73 @@ async function executeTradeWithGuardrails(params: {
     return { executed: false, audit };
   }
 
-  const idempotencyKey = `${spec.symbol}_${signalEval.signal}_${signalEval.snapshot.closedBarTime}`;
+  const idempotencyKey = `${spec.symbol}_${signalEval.signal}_${signalEval.timeframe}_${signalEval.snapshot.closedBarTime}`;
   let ticket = `SIM-${Date.now().toString().slice(-7)}`;
   let fillPrice = signalEval.entryPrice!;
 
   if (state.bridge.status === 'CONNECTED') {
-    const bridgeRes = await fetchFromBridge<{
-      ticket: string;
-      price: number;
-      volume: number;
-      accountMode: AccountMode;
-    }>('/order/send', {
-      method: 'POST',
-      body: JSON.stringify({
+    try {
+      const bridgeRes = await fetchFromBridge<{
+        ticket: string;
+        price: number;
+        volume: number;
+        accountMode: AccountMode;
+      }>('/order/send', {
+        method: 'POST',
+        body: JSON.stringify({
+          symbol: spec.symbol,
+          direction: signalEval.signal,
+          volume: riskEval.lotSize,
+          stopLoss: signalEval.stopLoss,
+          takeProfit: signalEval.takeProfit,
+          maxSlippagePoints: state.risk.maxSlippagePoints,
+          maxSpreadPoints: state.risk.maxSpreadPoints,
+          expectedAccountMode: state.requestedMode,
+          magic: 20261201,
+          comment: `ExConf_${signalEval.timeframe}`,
+          idempotencyKey,
+        }),
+      }, 10000);
+      ticket = bridgeRes.ticket;
+      fillPrice = bridgeRes.price;
+    } catch (err) {
+      const execErrMsg =
+        err instanceof Error ? err.message : `MT5 /order/send rejected for ${spec.symbol}`;
+      const errAudit: AuditTrailEntry = {
+        id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: Date.now(),
         symbol: spec.symbol,
+        timeframe: signalEval.timeframe,
+        contextTimeframe: signalEval.contextTimeframe,
+        strategyName: strategySignature,
+        dataSource,
+        marketTimestampMs,
+        closedBarTime: signalEval.snapshot.closedBarTime,
+        accountMode: state.requestedMode,
         direction: signalEval.signal,
-        volume: riskEval.lotSize,
-        stopLoss: signalEval.stopLoss,
-        takeProfit: signalEval.takeProfit,
-        maxSlippagePoints: state.risk.maxSlippagePoints,
-        maxSpreadPoints: state.risk.maxSpreadPoints,
-        expectedAccountMode: state.requestedMode,
-        magic: 20261201,
-        comment: `ExConf_${signalEval.timeframe}`,
-        idempotencyKey,
-      }),
-    }, 10000);
-    ticket = bridgeRes.ticket;
-    fillPrice = bridgeRes.price;
+        decision: 'EXECUTION_ERROR',
+        summary: `Execution error on ${spec.symbol} ${signalEval.signal}: ${execErrMsg}`,
+        exactReason: execErrMsg,
+        diagnostic: {
+          category: 'EXECUTION_ERROR',
+          label: 'Execution error',
+          detail: execErrMsg,
+          nextCandleCloseSec: getNextCandleCloseTime(signalEval.timeframe),
+        },
+        conditionsPassed,
+        conditionsFailed,
+        duplicateStatus: riskEval.duplicateStatus,
+        lotSize: riskEval.lotSize,
+        entryPrice: signalEval.entryPrice ?? undefined,
+        stopLoss: signalEval.stopLoss ?? undefined,
+        takeProfit: signalEval.takeProfit ?? undefined,
+        rules: signalEval.rules,
+        riskChecks: riskEval.checks,
+        aiAdvisory,
+      };
+      pushAudit(errAudit);
+      return { executed: false, audit: errAudit };
+    }
   }
 
   const pos: OpenPosition = {
@@ -867,15 +1522,14 @@ async function executeTradeWithGuardrails(params: {
     executedAtMs,
   });
 
-  const postCooldown = evaluateCooldownStatus({
+  const postDuplicateStatus = evaluateDuplicateSignalStatus({
     symbol: spec.symbol,
     direction: signalEval.signal,
     timeframe: signalEval.timeframe,
     strategySignature,
     closedBarTime: signalEval.snapshot.closedBarTime,
-    duplicateCooldownMinutes: state.risk.duplicateCooldownMinutes,
+    openPositions: state.bridge.status !== 'CONNECTED' ? state.openPositions : [...openPositions, pos],
     recentExecutions: state.recentExecutions,
-    nowMs: executedAtMs,
   });
 
   const summary = `${params.sourceAction} ${signalEval.signal} ${riskEval.lotSize.toFixed(2)} lots @ ${fillPrice.toFixed(spec.digits)} (Risk ${state.risk.riskPerTradePct.toFixed(2)}% = $${riskEval.riskAmountCurrency.toFixed(2)})`;
@@ -893,10 +1547,16 @@ async function executeTradeWithGuardrails(params: {
     direction: signalEval.signal,
     decision: 'EXECUTED',
     summary,
-    exactReason: `${summary} · ${postCooldown.reason}`,
+    exactReason: `${summary} · ${postDuplicateStatus.reason}`,
+    diagnostic: {
+      category: 'EXECUTED',
+      label: 'Executed',
+      detail: summary,
+      nextCandleCloseSec: getNextCandleCloseTime(signalEval.timeframe),
+    },
     conditionsPassed,
     conditionsFailed,
-    cooldownStatus: postCooldown,
+    duplicateStatus: postDuplicateStatus,
     lotSize: riskEval.lotSize,
     entryPrice: fillPrice,
     stopLoss: signalEval.stopLoss!,
@@ -1021,25 +1681,429 @@ async function startServer() {
     void manageOpenPositionsLifecycle();
   }, 5000);
 
+  interface MarketScanPayload {
+    scannedAtMs: number;
+    dataSource: DataSourceMode;
+    dataError: string | null;
+    bridge: BridgeDiagnostics;
+    count: number;
+    symbolErrors: { symbol: string; error: string }[];
+    markets: Record<string, unknown>[];
+    continuousScannerActive: boolean;
+    scannerTickCount: number;
+  }
+
+  let scannerTickCount = 0;
+  let lastContinuousScan: MarketScanPayload | null = null;
+  const lastAuditFingerprintBySymbol = new Map<string, string>();
+  let continuousScannerRunning = false;
+
+  async function runUnifiedMarketScan(options: {
+    category?: string;
+    forceRefresh?: boolean;
+    logAuditMode: 'ALL' | 'TRANSITIONS_ONLY' | 'NONE';
+    executeAutoTrades: boolean;
+  }): Promise<{ payload: MarketScanPayload; logs: AuditTrailEntry[] }> {
+    const category = options.category || 'ALL';
+    const forceRefresh = Boolean(options.forceRefresh);
+    activeMarketScanCount++;
+    const cycleLogs: AuditTrailEntry[] = [];
+
+    try {
+      try {
+        await verifyBridgeConnectivityAndAccount();
+      } catch (err) {
+        const dataError = err instanceof Error ? err.message : 'Live MT5 account check failed';
+        const diag: NonExecutionDiagnostic = {
+          category: 'MARKET_DATA_UNAVAILABLE',
+          label: 'Market data unavailable',
+          detail: dataError,
+        };
+        if (options.logAuditMode === 'ALL' || (options.logAuditMode === 'TRANSITIONS_ONLY' && lastAuditFingerprintBySymbol.get('ALL') !== dataError)) {
+          lastAuditFingerprintBySymbol.set('ALL', dataError);
+          const errAudit: AuditTrailEntry = {
+            id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: Date.now(),
+            symbol: 'ALL',
+            timeframe: state.strategy.executionTimeframe,
+            contextTimeframe: state.strategy.contextTimeframe,
+            strategyName: computeStrategySignature(state.strategy),
+            dataSource: state.bridge.dataSource,
+            accountMode: state.requestedMode,
+            direction: 'NONE',
+            decision: 'MT5_DATA_ERROR',
+            summary: dataError,
+            exactReason: dataError,
+            diagnostic: diag,
+            conditionsPassed: [],
+            conditionsFailed: [],
+            rules: [],
+            riskChecks: [],
+          };
+          pushAudit(errAudit);
+          cycleLogs.push(errAudit);
+        }
+        return {
+          payload: {
+            scannedAtMs: Date.now(),
+            dataSource: state.bridge.dataSource,
+            dataError,
+            bridge: withLatestBridgeLogs(state.bridge),
+            count: 0,
+            symbolErrors: [],
+            markets: [],
+            continuousScannerActive: true,
+            scannerTickCount,
+          },
+          logs: cycleLogs,
+        };
+      }
+
+      let universe: { specs: ExnessSymbolSpec[]; dataSource: DataSourceMode };
+      try {
+        universe = await getMarketUniverse();
+      } catch (err) {
+        const dataError = err instanceof Error ? err.message : 'Live MT5 bridge unavailable';
+        const diag: NonExecutionDiagnostic = {
+          category: 'MARKET_DATA_UNAVAILABLE',
+          label: 'Market data unavailable',
+          detail: dataError,
+        };
+        if (options.logAuditMode === 'ALL' || (options.logAuditMode === 'TRANSITIONS_ONLY' && lastAuditFingerprintBySymbol.get('ALL') !== dataError)) {
+          lastAuditFingerprintBySymbol.set('ALL', dataError);
+          const errAudit: AuditTrailEntry = {
+            id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: Date.now(),
+            symbol: 'ALL',
+            timeframe: state.strategy.executionTimeframe,
+            contextTimeframe: state.strategy.contextTimeframe,
+            strategyName: computeStrategySignature(state.strategy),
+            dataSource: state.bridge.dataSource,
+            accountMode: state.requestedMode,
+            direction: 'NONE',
+            decision: 'MT5_DATA_ERROR',
+            summary: dataError,
+            exactReason: dataError,
+            diagnostic: diag,
+            conditionsPassed: [],
+            conditionsFailed: [],
+            rules: [],
+            riskChecks: [],
+          };
+          pushAudit(errAudit);
+          cycleLogs.push(errAudit);
+        }
+        return {
+          payload: {
+            scannedAtMs: Date.now(),
+            dataSource: state.bridge.dataSource,
+            dataError,
+            bridge: withLatestBridgeLogs(state.bridge),
+            count: 0,
+            symbolErrors: [],
+            markets: [],
+            continuousScannerActive: true,
+            scannerTickCount,
+          },
+          logs: cycleLogs,
+        };
+      }
+
+      const account = await getActiveAccount(true);
+      const { positions: activePositions } = await getActivePositions();
+      const filtered =
+        category === 'ALL'
+          ? universe.specs
+          : universe.specs.filter((s) => s.category === category);
+      const strategySignature = computeStrategySignature(state.strategy);
+
+      const settled = await mapInBatches(filtered, 2, async (spec) => {
+        const { evaluation, execCandles } = await evaluateSymbolSetup(
+          spec,
+          universe.dataSource,
+          undefined,
+          forceRefresh
+        );
+        return { spec, evaluation, execCandles };
+      });
+
+      const markets: Record<string, unknown>[] = [];
+      const symbolErrors: { symbol: string; error: string }[] = [];
+
+      for (let i = 0; i < settled.length; i++) {
+        const item = settled[i];
+        const spec = filtered[i];
+
+        if (item.status === 'rejected') {
+          const errMsg = item.reason instanceof Error ? item.reason.message : 'Candle fetch failed';
+          symbolErrors.push({ symbol: spec.symbol, error: errMsg });
+
+          const fingerprint = `ERR:${errMsg}`;
+          if (
+            options.logAuditMode === 'ALL' ||
+            (options.logAuditMode === 'TRANSITIONS_ONLY' &&
+              lastAuditFingerprintBySymbol.get(spec.symbol) !== fingerprint)
+          ) {
+            lastAuditFingerprintBySymbol.set(spec.symbol, fingerprint);
+            const dataSourceForErr: DataSourceMode =
+              state.bridge.status === 'CONNECTED' ? 'MT5_DATA_ERROR' : state.bridge.dataSource;
+            const errAudit: AuditTrailEntry = {
+              id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              timestamp: Date.now(),
+              symbol: spec.symbol,
+              timeframe: state.strategy.executionTimeframe,
+              contextTimeframe: state.strategy.contextTimeframe,
+              strategyName: strategySignature,
+              dataSource: dataSourceForErr,
+              marketTimestampMs: spec.bridgeFetchedAtMs ?? spec.tickTimestampMs,
+              accountMode: state.requestedMode,
+              direction: 'NONE',
+              decision: 'MT5_DATA_ERROR',
+              summary: `Live MT5 candle fetch failed for ${spec.symbol} (${state.strategy.executionTimeframe}): ${errMsg}`,
+              exactReason: errMsg,
+              diagnostic: {
+                category: 'MARKET_DATA_UNAVAILABLE',
+                label: 'Market data unavailable',
+                detail: errMsg,
+              },
+              conditionsPassed: [],
+              conditionsFailed: [],
+              rules: [],
+              riskChecks: [],
+            };
+            pushAudit(errAudit);
+            cycleLogs.push(errAudit);
+          }
+          continue;
+        }
+
+        const { evaluation, execCandles } = item.value;
+        const evalKey = `${spec.symbol}:${evaluation.timeframe}:${strategySignature}`;
+        const priorEvaluatedBar = evaluatedClosedBarByKey.get(evalKey);
+        const conditionsPassed = evaluation.rules.filter((r) => r.passed).map((r) => r.label);
+        const conditionsFailed = evaluation.rules
+          .filter((r) => !r.passed)
+          .map((r) => `${r.label} (${r.actual})`);
+        const marketTimestampMs = spec.bridgeFetchedAtMs ?? spec.tickTimestampMs;
+
+        const duplicateStatus = evaluateDuplicateSignalStatus({
+          symbol: spec.symbol,
+          direction: evaluation.signal,
+          timeframe: evaluation.timeframe,
+          strategySignature,
+          closedBarTime: evaluation.snapshot.closedBarTime,
+          openPositions: activePositions,
+          recentExecutions: state.recentExecutions,
+        });
+
+        let riskEval: ReturnType<typeof evaluateRiskAndSize> | undefined;
+        let diagnostic: NonExecutionDiagnostic;
+
+        if (evaluation.signal !== 'NONE') {
+          riskEval = evaluateRiskAndSize({
+            signalEval: evaluation,
+            spec,
+            account,
+            requestedMode: state.requestedMode,
+            realModeConfirmed: state.realModeConfirmed,
+            emergencyStopped: state.emergencyStopped,
+            bridgeConnected:
+              state.requestedMode === 'DEMO'
+                ? state.bridge.status === 'CONNECTED' ||
+                  !state.risk.pauseOnConnectionLoss ||
+                  universe.dataSource === 'HISTORICAL_SANDBOX_FEED'
+                : state.bridge.status === 'CONNECTED',
+            openPositions: activePositions,
+            recentExecutions: state.recentExecutions,
+            risk: state.risk,
+            strategySignature,
+          });
+        }
+
+        if (
+          options.executeAutoTrades &&
+          evaluation.signal !== 'NONE' &&
+          state.autoTradeArmed &&
+          !state.emergencyStopped
+        ) {
+          const outcome = await executeTradeWithGuardrails({
+            spec,
+            signalEval: evaluation,
+            dataSource: universe.dataSource,
+            openPositions: activePositions,
+            requireAiGate: state.strategy.enableAiConfirmation,
+            sourceAction: 'AUTO',
+          });
+          if (outcome.executed) {
+            const { positions: refreshedPositions } = await getActivePositions();
+            activePositions.splice(0, activePositions.length, ...refreshedPositions);
+          }
+          diagnostic = outcome.audit.diagnostic || {
+            category: outcome.executed ? 'EXECUTED' : 'EXECUTION_ERROR',
+            label: outcome.executed ? 'Executed' : 'Execution error',
+            detail: outcome.audit.exactReason || outcome.audit.summary,
+          };
+          lastAuditFingerprintBySymbol.set(
+            spec.symbol,
+            `${outcome.audit.decision}:${evaluation.snapshot.closedBarTime}:${diagnostic.category}`
+          );
+          cycleLogs.push(outcome.audit);
+        } else {
+          diagnostic = buildDiagnosticForSetup({
+            evaluation,
+            conditionsFailed,
+            duplicateStatus,
+            priorEvaluatedClosedBarTime: priorEvaluatedBar,
+            riskEval,
+            autoTradeArmed: state.autoTradeArmed,
+            emergencyStopped: state.emergencyStopped,
+          });
+
+          if (options.logAuditMode !== 'NONE') {
+            const decision: AuditTrailEntry['decision'] =
+              evaluation.signal === 'NONE'
+                ? 'WAIT'
+                : riskEval?.approved
+                  ? 'SIGNAL_READY'
+                  : 'REJECTED_RISK';
+            const fingerprint = `${decision}:${evaluation.signal}:${evaluation.snapshot.closedBarTime}:${diagnostic.category}:${riskEval?.rejectionReason || ''}`;
+            const shouldLog =
+              options.logAuditMode === 'ALL' ||
+              lastAuditFingerprintBySymbol.get(spec.symbol) !== fingerprint;
+
+            if (shouldLog) {
+              lastAuditFingerprintBySymbol.set(spec.symbol, fingerprint);
+              const audit: AuditTrailEntry = {
+                id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                timestamp: Date.now(),
+                symbol: spec.symbol,
+                timeframe: evaluation.timeframe,
+                contextTimeframe: evaluation.contextTimeframe,
+                strategyName: strategySignature,
+                dataSource: universe.dataSource,
+                marketTimestampMs,
+                closedBarTime: evaluation.snapshot.closedBarTime,
+                accountMode: state.requestedMode,
+                direction: evaluation.signal,
+                decision,
+                summary: `${diagnostic.label}: ${diagnostic.detail}`,
+                exactReason: diagnostic.detail,
+                diagnostic,
+                conditionsPassed,
+                conditionsFailed,
+                duplicateStatus: riskEval?.duplicateStatus ?? duplicateStatus,
+                lotSize: riskEval?.lotSize,
+                entryPrice: evaluation.entryPrice ?? undefined,
+                stopLoss: evaluation.stopLoss ?? undefined,
+                takeProfit: evaluation.takeProfit ?? undefined,
+                rules: evaluation.rules,
+                riskChecks: riskEval?.checks ?? [],
+              };
+              pushAudit(audit);
+              cycleLogs.push(audit);
+            }
+          }
+        }
+
+        evaluatedClosedBarByKey.set(evalKey, evaluation.snapshot.closedBarTime);
+
+        markets.push({
+          spec,
+          evaluation,
+          recentCandles: execCandles.slice(-70),
+          dataSource: universe.dataSource,
+          duplicateStatus: riskEval?.duplicateStatus ?? duplicateStatus,
+          diagnostic,
+          conditionsPassed,
+          conditionsFailed,
+          waitReason: diagnostic.category === 'EXECUTED' ? null : diagnostic.detail,
+        });
+      }
+
+      const overallError =
+        markets.length === 0 && symbolErrors.length > 0
+          ? `Live MT5 bridge connected, but candle retrieval failed for ${symbolErrors.length} symbol(s): ${symbolErrors[0].symbol} (${state.strategy.executionTimeframe}) — ${symbolErrors[0].error}`
+          : null;
+
+      if (overallError) {
+        state.bridge.dataSource = 'MT5_DATA_ERROR';
+        state.bridge.lastError = overallError;
+      } else {
+        state.bridge.dataSource = universe.dataSource;
+        state.bridge.lastError = null;
+        lastAuditFingerprintBySymbol.delete('ALL');
+      }
+      state.bridge = withLatestBridgeLogs(state.bridge);
+
+      const payload: MarketScanPayload = {
+        scannedAtMs: Date.now(),
+        dataSource: overallError ? 'MT5_DATA_ERROR' : universe.dataSource,
+        dataError: overallError,
+        bridge: state.bridge,
+        count: markets.length,
+        symbolErrors,
+        markets,
+        continuousScannerActive: true,
+        scannerTickCount,
+      };
+      if (category === 'ALL') {
+        lastContinuousScan = payload;
+      }
+      return { payload, logs: cycleLogs };
+    } finally {
+      activeMarketScanCount = Math.max(0, activeMarketScanCount - 1);
+    }
+  }
+
+  // Continuous sequential market scanner loop (never uses arbitrary signal/post-trade waiting timers)
+  const scheduleContinuousScanner = (delayMs = 2500) => {
+    setTimeout(async () => {
+      try {
+        if (!continuousScannerRunning && activeMarketScanCount === 0) {
+          continuousScannerRunning = true;
+          scannerTickCount++;
+          await runUnifiedMarketScan({
+            category: 'ALL',
+            forceRefresh: false,
+            logAuditMode: 'TRANSITIONS_ONLY',
+            executeAutoTrades: true,
+          });
+        }
+      } catch {
+        // Diagnostic state is captured inside runUnifiedMarketScan / bridge logs
+      } finally {
+        continuousScannerRunning = false;
+        scheduleContinuousScanner(2500);
+      }
+    }, delayMs);
+  };
+
   app.get('/api/health', async (_req: Request, res: Response) => {
     const bridge = await refreshBridgeHealth();
-    res.json({ ok: true, bridge });
+    res.json({ ok: true, bridge, continuousScannerActive: true, scannerTickCount });
   });
 
   app.get('/api/workspace', async (_req: Request, res: Response) => {
-    await refreshBridgeHealth();
+    if (activeMarketScanCount === 0) {
+      await refreshBridgeHealth();
+    }
+
     let account: AccountInfo = { ...state.sandboxAccount };
     let accountError: string | null = null;
-    try {
-      account = await getActiveAccount();
-    } catch (err) {
-      accountError = err instanceof Error ? err.message : 'Unable to fetch live MT5 account';
+    if (activeMarketScanCount > 0 && state.bridge.status === 'CONNECTED' && lastKnownLiveAccount) {
+      account = lastKnownLiveAccount;
+    } else {
+      try {
+        account = await getActiveAccount(true);
+      } catch (err) {
+        accountError = err instanceof Error ? err.message : 'Unable to fetch live MT5 account';
+      }
     }
 
     let positions = state.openPositions;
     let orders = state.pendingOrders;
 
-    if (state.bridge.status === 'CONNECTED') {
+    if (state.bridge.status === 'CONNECTED' && activeMarketScanCount === 0) {
       try {
         const live = await getActivePositions();
         positions = live.positions;
@@ -1055,11 +2119,14 @@ async function startServer() {
       autoTradeArmed: state.autoTradeArmed,
       emergencyStopped: state.emergencyStopped,
       allowOfflineSandbox: state.allowOfflineSandbox,
+      continuousScannerActive: true,
+      scannerTickCount,
+      lastScanAtMs: lastContinuousScan?.scannedAtMs ?? null,
       accountError,
       strategy: state.strategy,
       risk: state.risk,
       account,
-      bridge: state.bridge,
+      bridge: withLatestBridgeLogs(state.bridge),
       openPositions: positions,
       pendingOrders: orders,
       closedTrades: state.closedTrades,
@@ -1067,308 +2134,90 @@ async function startServer() {
     });
   });
 
+  const inFlightScansByCategory = new Map<string, Promise<MarketScanPayload>>();
+
   app.get('/api/market/scan', async (req: Request, res: Response) => {
     const category = typeof req.query.category === 'string' ? req.query.category : 'ALL';
-    await refreshBridgeHealth();
+    const forceRefresh = req.query.force === '1' || req.query.force === 'true';
 
-    let universe: { specs: ExnessSymbolSpec[]; dataSource: DataSourceMode };
-    try {
-      universe = await getMarketUniverse();
-    } catch (err) {
-      const dataError = err instanceof Error ? err.message : 'Live MT5 bridge unavailable';
-      res.json({
-        scannedAtMs: Date.now(),
-        dataSource: state.bridge.dataSource,
-        dataError,
-        bridge: state.bridge,
-        count: 0,
-        symbolErrors: [],
-        markets: [],
-      });
+    // Serve fresh continuous scan snapshot without hammering MT5 IPC unless forced or stale
+    if (
+      !forceRefresh &&
+      category === 'ALL' &&
+      lastContinuousScan &&
+      Date.now() - lastContinuousScan.scannedAtMs < 2000 &&
+      activeMarketScanCount > 0
+    ) {
+      res.json(lastContinuousScan);
       return;
     }
 
-    const filtered =
-      category === 'ALL' ? universe.specs : universe.specs.filter((s) => s.category === category);
-    const strategySignature = computeStrategySignature(state.strategy);
+    const cacheKey = `${category}:${forceRefresh ? 'force' : 'live'}`;
+    const existingScan = inFlightScansByCategory.get(cacheKey);
+    if (existingScan) {
+      const payload = await existingScan;
+      res.json(payload);
+      return;
+    }
 
-    const settled = await mapInBatches(filtered, 4, async (spec) => {
-      const { evaluation, execCandles } = await evaluateSymbolSetup(spec, universe.dataSource);
-      const cooldownStatus: CooldownStatus = evaluateCooldownStatus({
-        symbol: spec.symbol,
-        direction: evaluation.signal,
-        timeframe: evaluation.timeframe,
-        strategySignature,
-        closedBarTime: evaluation.snapshot.closedBarTime,
-        duplicateCooldownMinutes: state.risk.duplicateCooldownMinutes,
-        recentExecutions: state.recentExecutions,
-      });
-      const conditionsPassed = evaluation.rules.filter((r) => r.passed).map((r) => r.label);
-      const conditionsFailed = evaluation.rules
-        .filter((r) => !r.passed)
-        .map((r) => `${r.label} (${r.actual})`);
-      const waitReason =
-        evaluation.signal === 'NONE'
-          ? `WAIT: ${conditionsFailed.join('; ')}${cooldownStatus.active ? ` · ${cooldownStatus.reason}` : ''}`
-          : cooldownStatus.active
-            ? cooldownStatus.reason
-            : null;
-      return {
-        spec,
-        evaluation,
-        recentCandles: execCandles.slice(-70),
-        dataSource: universe.dataSource,
-        cooldownStatus,
-        conditionsPassed,
-        conditionsFailed,
-        waitReason,
-      };
-    });
-
-    const markets = [];
-    const symbolErrors: { symbol: string; error: string }[] = [];
-    for (let i = 0; i < settled.length; i++) {
-      const item = settled[i];
-      if (item.status === 'fulfilled') {
-        markets.push(item.value);
-      } else {
-        symbolErrors.push({
-          symbol: filtered[i].symbol,
-          error: item.reason instanceof Error ? item.reason.message : 'Failed to load candles',
+    const scanPromise = (async (): Promise<MarketScanPayload> => {
+      try {
+        const { payload } = await runUnifiedMarketScan({
+          category,
+          forceRefresh,
+          logAuditMode: 'NONE',
+          executeAutoTrades: false,
         });
+        return payload;
+      } finally {
+        inFlightScansByCategory.delete(cacheKey);
       }
-    }
+    })();
 
-    const overallError =
-      markets.length === 0 && symbolErrors.length > 0
-        ? `Live MT5 bridge connected, but candle retrieval failed for ${symbolErrors.length} symbol(s): ${symbolErrors[0].symbol} — ${symbolErrors[0].error}`
-        : null;
-
-    if (overallError) {
-      state.bridge.dataSource = 'MT5_DATA_ERROR';
-      state.bridge.lastError = overallError;
-    }
-
-    res.json({
-      scannedAtMs: Date.now(),
-      dataSource: overallError ? 'MT5_DATA_ERROR' : universe.dataSource,
-      dataError: overallError,
-      bridge: state.bridge,
-      count: markets.length,
-      symbolErrors,
-      markets,
-    });
+    inFlightScansByCategory.set(cacheKey, scanPromise);
+    const payload = await scanPromise;
+    res.json(payload);
   });
 
   app.post('/api/scanner/run-cycle', async (_req: Request, res: Response) => {
-    await refreshBridgeHealth();
+    const { payload, logs } = await runUnifiedMarketScan({
+      category: 'ALL',
+      forceRefresh: true,
+      logAuditMode: 'ALL',
+      executeAutoTrades: true,
+    });
 
-    let universe: { specs: ExnessSymbolSpec[]; dataSource: DataSourceMode };
-    try {
-      universe = await getMarketUniverse();
-    } catch (err) {
-      const exactReason = err instanceof Error ? err.message : 'Live MT5 bridge unavailable';
-      const errAudit: AuditTrailEntry = {
-        id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        timestamp: Date.now(),
-        symbol: 'ALL',
-        timeframe: state.strategy.executionTimeframe,
-        contextTimeframe: state.strategy.contextTimeframe,
-        strategyName: computeStrategySignature(state.strategy),
-        dataSource: state.bridge.dataSource,
-        accountMode: state.requestedMode,
-        direction: 'NONE',
-        decision: 'MT5_DATA_ERROR',
-        summary: exactReason,
-        exactReason,
-        conditionsPassed: [],
-        conditionsFailed: [],
-        rules: [],
-        riskChecks: [],
-      };
-      pushAudit(errAudit);
+    if (payload.count === 0 && payload.dataError) {
       res.status(503).json({
-        error: exactReason,
-        dataSource: state.bridge.dataSource,
+        error: payload.dataError,
+        dataSource: payload.dataSource,
         scannedSymbols: 0,
         signalsEvaluated: 0,
-        logs: [errAudit],
+        logs,
       });
       return;
     }
 
-    const account = await getActiveAccount();
-    const { positions: activePositions } = await getActivePositions();
-    const strategySignature = computeStrategySignature(state.strategy);
-    const cycleLogs: AuditTrailEntry[] = [];
-
-    const settled = await mapInBatches(universe.specs, 4, async (spec) => {
-      const { evaluation } = await evaluateSymbolSetup(spec, universe.dataSource);
-      return { spec, evaluation };
-    });
-
-    for (let i = 0; i < settled.length; i++) {
-      const item = settled[i];
-      const spec = universe.specs[i];
-      if (item.status === 'rejected') {
-        const errMsg = item.reason instanceof Error ? item.reason.message : 'Candle fetch failed';
-        const errAudit: AuditTrailEntry = {
-          id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: Date.now(),
-          symbol: spec.symbol,
-          timeframe: state.strategy.executionTimeframe,
-          contextTimeframe: state.strategy.contextTimeframe,
-          strategyName: strategySignature,
-          dataSource: 'MT5_DATA_ERROR',
-          marketTimestampMs: spec.bridgeFetchedAtMs ?? spec.tickTimestampMs,
-          accountMode: state.requestedMode,
-          direction: 'NONE',
-          decision: 'MT5_DATA_ERROR',
-          summary: `Live MT5 candle fetch failed for ${spec.symbol}: ${errMsg}`,
-          exactReason: errMsg,
-          conditionsPassed: [],
-          conditionsFailed: [],
-          rules: [],
-          riskChecks: [],
-        };
-        pushAudit(errAudit);
-        cycleLogs.push(errAudit);
-        continue;
-      }
-
-      const { evaluation } = item.value;
-      const conditionsPassed = evaluation.rules.filter((r) => r.passed).map((r) => r.label);
-      const conditionsFailed = evaluation.rules
-        .filter((r) => !r.passed)
-        .map((r) => `${r.label} (${r.actual})`);
-      const marketTimestampMs = spec.bridgeFetchedAtMs ?? spec.tickTimestampMs;
-
-      if (evaluation.signal === 'NONE') {
-        const cooldownStatus = evaluateCooldownStatus({
-          symbol: spec.symbol,
-          direction: 'NONE',
-          timeframe: evaluation.timeframe,
-          strategySignature,
-          closedBarTime: evaluation.snapshot.closedBarTime,
-          duplicateCooldownMinutes: state.risk.duplicateCooldownMinutes,
-          recentExecutions: state.recentExecutions,
-        });
-        const exactReason = `WAIT: ${conditionsFailed.join('; ')}${cooldownStatus.active ? ` · ${cooldownStatus.reason}` : ''}`;
-        const waitAudit: AuditTrailEntry = {
-          id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: Date.now(),
-          symbol: spec.symbol,
-          timeframe: evaluation.timeframe,
-          contextTimeframe: evaluation.contextTimeframe,
-          strategyName: strategySignature,
-          dataSource: universe.dataSource,
-          marketTimestampMs,
-          closedBarTime: evaluation.snapshot.closedBarTime,
-          accountMode: state.requestedMode,
-          direction: 'NONE',
-          decision: 'WAIT',
-          summary: `WAIT (${evaluation.passedCount}/${evaluation.totalRules} passed): ${conditionsFailed.slice(0, 2).join(', ') || 'No confluence trigger'}`,
-          exactReason,
-          conditionsPassed,
-          conditionsFailed,
-          cooldownStatus,
-          rules: evaluation.rules,
-          riskChecks: [],
-        };
-        pushAudit(waitAudit);
-        cycleLogs.push(waitAudit);
-        continue;
-      }
-
-      if (state.autoTradeArmed && !state.emergencyStopped) {
-        const outcome = await executeTradeWithGuardrails({
-          spec,
-          signalEval: evaluation,
-          dataSource: universe.dataSource,
-          openPositions: activePositions,
-          requireAiGate: state.strategy.enableAiConfirmation,
-          sourceAction: 'AUTO',
-        });
-        if (outcome.executed) {
-          const { positions: refreshedPositions } = await getActivePositions();
-          activePositions.splice(0, activePositions.length, ...refreshedPositions);
-        }
-        cycleLogs.push(outcome.audit);
-      } else {
-        const riskEval = evaluateRiskAndSize({
-          signalEval: evaluation,
-          spec,
-          account,
-          requestedMode: state.requestedMode,
-          realModeConfirmed: state.realModeConfirmed,
-          emergencyStopped: state.emergencyStopped,
-          bridgeConnected:
-            state.requestedMode === 'DEMO'
-              ? state.bridge.status === 'CONNECTED' ||
-                !state.risk.pauseOnConnectionLoss ||
-                universe.dataSource === 'HISTORICAL_SANDBOX_FEED'
-              : state.bridge.status === 'CONNECTED',
-          openPositions: activePositions,
-          recentExecutions: state.recentExecutions,
-          risk: state.risk,
-          strategySignature,
-        });
-
-        const exactReason = riskEval.approved
-          ? `SIGNAL_READY: Valid ${evaluation.signal} setup detected (Auto-Trade disarmed). Size ${riskEval.lotSize.toFixed(2)} lots.`
-          : riskEval.cooldownStatus.active
-            ? riskEval.cooldownStatus.reason
-            : `Setup detected but blocked by risk check: ${riskEval.rejectionReason}`;
-
-        const audit: AuditTrailEntry = {
-          id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: Date.now(),
-          symbol: spec.symbol,
-          timeframe: evaluation.timeframe,
-          contextTimeframe: evaluation.contextTimeframe,
-          strategyName: strategySignature,
-          dataSource: universe.dataSource,
-          marketTimestampMs,
-          closedBarTime: evaluation.snapshot.closedBarTime,
-          accountMode: state.requestedMode,
-          direction: evaluation.signal,
-          decision: riskEval.approved ? 'SIGNAL_READY' : 'REJECTED_RISK',
-          summary: exactReason,
-          exactReason,
-          conditionsPassed,
-          conditionsFailed,
-          cooldownStatus: riskEval.cooldownStatus,
-          lotSize: riskEval.lotSize,
-          entryPrice: evaluation.entryPrice ?? undefined,
-          stopLoss: evaluation.stopLoss ?? undefined,
-          takeProfit: evaluation.takeProfit ?? undefined,
-          rules: evaluation.rules,
-          riskChecks: riskEval.checks,
-        };
-        pushAudit(audit);
-        cycleLogs.push(audit);
-      }
-    }
-
-    const allCandlesFailed =
-      settled.length > 0 && settled.every((item) => item.status === 'rejected');
-    if (allCandlesFailed) {
-      state.bridge.dataSource = 'MT5_DATA_ERROR';
-      state.bridge.lastError = `Live MT5 candle retrieval failed for all ${settled.length} symbol(s).`;
-    }
-
     res.json({
-      scannedSymbols: universe.specs.length,
-      dataSource: allCandlesFailed ? 'MT5_DATA_ERROR' : universe.dataSource,
-      signalsEvaluated: cycleLogs.filter((l) => l.decision !== 'WAIT').length,
-      waitCount: cycleLogs.filter((l) => l.decision === 'WAIT').length,
-      logs: cycleLogs,
+      scannedSymbols: payload.count + payload.symbolErrors.length,
+      dataSource: payload.dataSource,
+      signalsEvaluated: logs.filter((l) => l.decision !== 'WAIT').length,
+      waitCount: logs.filter((l) => l.decision === 'WAIT').length,
+      logs,
     });
   });
 
   app.post('/api/trade/execute', async (req: Request, res: Response) => {
     const symbol = typeof req.body?.symbol === 'string' ? req.body.symbol : '';
-    await refreshBridgeHealth();
+    try {
+      await verifyBridgeConnectivityAndAccount();
+    } catch (err) {
+      res.status(503).json({
+        executed: false,
+        error: err instanceof Error ? err.message : 'Live MT5 account verification failed.',
+      });
+      return;
+    }
 
     let universe: { specs: ExnessSymbolSpec[]; dataSource: DataSourceMode };
     try {
@@ -1387,7 +2236,7 @@ async function startServer() {
       return;
     }
 
-    const { evaluation } = await evaluateSymbolSetup(spec, universe.dataSource);
+    const { evaluation } = await evaluateSymbolSetup(spec, universe.dataSource, undefined, true);
     const { positions: activePositions } = await getActivePositions();
     const outcome = await executeTradeWithGuardrails({
       spec,
@@ -1656,6 +2505,10 @@ async function startServer() {
       return;
     }
     state.allowOfflineSandbox = enabled;
+    candleSeriesCache.clear();
+    evaluatedClosedBarByKey.clear();
+    lastAuditFingerprintBySymbol.clear();
+    lastContinuousScan = null;
     const bridge = await refreshBridgeHealth();
     res.json({ allowOfflineSandbox: state.allowOfflineSandbox, bridge });
   });
@@ -1711,6 +2564,10 @@ async function startServer() {
       enableAiConfirmation: body.enableAiConfirmation !== undefined ? Boolean(body.enableAiConfirmation) : state.strategy.enableAiConfirmation,
       aiConfidenceMin: Math.max(0.5, Math.min(0.95, Number(body.aiConfidenceMin) || state.strategy.aiConfidenceMin)),
     };
+    candleSeriesCache.clear();
+    evaluatedClosedBarByKey.clear();
+    lastAuditFingerprintBySymbol.clear();
+    lastContinuousScan = null;
     res.json({ strategy: state.strategy });
   });
 
@@ -1727,7 +2584,6 @@ async function startServer() {
       maxTickAgeMs: Math.max(500, Math.min(60000, Number(body.maxTickAgeMs) || state.risk.maxTickAgeMs)),
       dailyLossLimitPct: Math.max(0.5, Math.min(20.0, Number(body.dailyLossLimitPct) || state.risk.dailyLossLimitPct)),
       maxDrawdownPct: Math.max(1.0, Math.min(35.0, Number(body.maxDrawdownPct) || state.risk.maxDrawdownPct)),
-      duplicateCooldownMinutes: Math.max(1, Math.min(1440, Number(body.duplicateCooldownMinutes) || state.risk.duplicateCooldownMinutes)),
       pauseOnConnectionLoss:
         body.pauseOnConnectionLoss !== undefined
           ? Boolean(body.pauseOnConnectionLoss)
@@ -1740,13 +2596,122 @@ async function startServer() {
     if (typeof req.body?.bridgeUrl === 'string' && req.body.bridgeUrl.trim()) {
       try {
         bridgeUrl = validateBridgeUrl(req.body.bridgeUrl.trim());
+        cachedLocalBridgeToken = null;
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid bridge URL' });
         return;
       }
     }
+    candleSeriesCache.clear();
+    evaluatedClosedBarByKey.clear();
+    lastAuditFingerprintBySymbol.clear();
+    lastContinuousScan = null;
     const bridge = await refreshBridgeHealth();
     res.json({ bridge });
+  });
+
+  app.post('/api/bridge/verify-candles', async (req: Request, res: Response) => {
+    const requestedSymbol =
+      typeof req.body?.symbol === 'string' && req.body.symbol.trim()
+        ? req.body.symbol.trim()
+        : '';
+
+    const health = await refreshBridgeHealth();
+    if (health.status !== 'CONNECTED' || !health.terminalConnected) {
+      res.status(503).json({
+        ok: false,
+        error: health.lastError || 'Local MT5 bridge is disconnected or terminal is offline.',
+        bridge: health,
+      });
+      return;
+    }
+
+    try {
+      const account = await getActiveAccount();
+      const symRes = await fetchFromBridge<{
+        symbols: ExnessSymbolSpec[];
+        totalBrokerSymbols?: number;
+        marketWatchVisibleCount?: number;
+      }>('/symbols?limit=40', undefined, 25000, { retries: 1 });
+
+      const targetSpec =
+        (requestedSymbol
+          ? symRes.symbols.find((s) => s.symbol === requestedSymbol)
+          : undefined) ||
+        symRes.symbols[0];
+      const symbolToCheck = requestedSymbol || targetSpec?.symbol || 'EURUSDm';
+
+      const h1Res = await fetchFromBridge<{
+        symbol: string;
+        timeframe: string;
+        count: number;
+        visible?: boolean;
+        candles: Candle[];
+      }>(
+        `/candles/${encodeURIComponent(symbolToCheck)}?timeframe=H1&count=280`,
+        undefined,
+        25000,
+        { retries: 1, symbol: symbolToCheck, timeframe: 'H1' }
+      );
+
+      const h4Res = await fetchFromBridge<{
+        symbol: string;
+        timeframe: string;
+        count: number;
+        visible?: boolean;
+        candles: Candle[];
+      }>(
+        `/candles/${encodeURIComponent(symbolToCheck)}?timeframe=H4&count=240`,
+        undefined,
+        25000,
+        { retries: 1, symbol: symbolToCheck, timeframe: 'H4' }
+      );
+
+      const latestH1 = h1Res.candles[h1Res.candles.length - 1];
+      const latestH4 = h4Res.candles[h4Res.candles.length - 1];
+
+      res.json({
+        ok: true,
+        bridge: withLatestBridgeLogs(state.bridge),
+        account: {
+          login: account.login,
+          server: account.server,
+          tradeMode: account.tradeMode,
+          currency: account.currency,
+          balance: account.balance,
+          equity: account.equity,
+        },
+        symbolsCount: symRes.symbols.length,
+        totalBrokerSymbols: symRes.totalBrokerSymbols ?? symRes.symbols.length,
+        marketWatchVisibleCount: symRes.marketWatchVisibleCount ?? symRes.symbols.length,
+        testedSymbol: symbolToCheck,
+        symbolBid: targetSpec?.bid ?? null,
+        symbolAsk: targetSpec?.ask ?? null,
+        symbolSpreadPoints: targetSpec?.spreadPoints ?? null,
+        h1: {
+          count: h1Res.candles.length,
+          visible: h1Res.visible ?? true,
+          latestTimeIso: latestH1 ? new Date(latestH1.time * 1000).toISOString() : null,
+          latestClose: latestH1?.close ?? null,
+        },
+        h4: {
+          count: h4Res.candles.length,
+          visible: h4Res.visible ?? true,
+          latestTimeIso: latestH4 ? new Date(latestH4.time * 1000).toISOString() : null,
+          latestClose: latestH4?.close ?? null,
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Live MT5 candle verification failed';
+      state.bridge.dataSource = 'MT5_DATA_ERROR';
+      state.bridge.lastError = msg;
+      state.bridge = withLatestBridgeLogs(state.bridge);
+      res.status(502).json({
+        ok: false,
+        error: msg,
+        bridge: state.bridge,
+      });
+    }
   });
 
   app.post('/api/backtest/run', async (req: Request, res: Response) => {
@@ -1793,7 +2758,9 @@ async function startServer() {
         spec.symbol,
         cfg.timeframe,
         cfg.barsCount,
-        'MT5_LOCAL_BRIDGE'
+        'MT5_LOCAL_BRIDGE',
+        undefined,
+        true
       );
       dataSourceLabel = 'Live MT5 Bridge Historical Rates';
     } else {
@@ -1944,6 +2911,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Exness Confluence Terminal listening on http://0.0.0.0:${PORT}`);
+    scheduleContinuousScanner(300);
   });
 }
 

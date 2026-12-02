@@ -60,7 +60,6 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   maxTickAgeMs: 5000,
   dailyLossLimitPct: 3.0,
   maxDrawdownPct: 8.0,
-  duplicateCooldownMinutes: 60,
   pauseOnConnectionLoss: true,
 };
 

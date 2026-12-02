@@ -193,17 +193,10 @@ export const RiskSettingsView: React.FC<RiskSettingsViewProps> = ({ risk, onSave
               />
             </div>
             <div>
-              <label className="block text-slate-500 mb-1">Duplicate Cooldown (Minutes)</label>
-              <input
-                type="number"
-                min={1}
-                max={1440}
-                value={draft.duplicateCooldownMinutes}
-                onChange={(e) =>
-                  setDraft({ ...draft, duplicateCooldownMinutes: Number(e.target.value) })
-                }
-                className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] font-mono"
-              />
+              <label className="block text-slate-500 mb-1">Post-Trade Cooldown Timer</label>
+              <div className="w-full px-2.5 py-1.5 rounded border border-emerald-500/30 bg-emerald-500/10 font-mono text-emerald-600 dark:text-emerald-400">
+                Disabled (0s wait · Duplicate Signal Guard Active)
+              </div>
             </div>
           </div>
 

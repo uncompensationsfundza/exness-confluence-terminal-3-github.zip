@@ -12,10 +12,11 @@ import {
   AccountMode,
   AiAdvisoryResult,
   Candle,
-  CooldownStatus,
   DataSourceMode,
+  DuplicateSignalStatus,
   ExnessSymbolSpec,
   MarketCategory,
+  NonExecutionDiagnostic,
   SignalEvaluation,
 } from '../types/trading';
 import { ConfluenceChart } from './ConfluenceChart';
@@ -25,7 +26,8 @@ export interface ScannedMarketItem {
   evaluation: SignalEvaluation;
   recentCandles: Candle[];
   dataSource?: DataSourceMode;
-  cooldownStatus?: CooldownStatus;
+  duplicateStatus?: DuplicateSignalStatus;
+  diagnostic?: NonExecutionDiagnostic;
   conditionsPassed?: string[];
   conditionsFailed?: string[];
   waitReason?: string | null;
@@ -38,7 +40,7 @@ interface MarketScannerViewProps {
   dataError: string | null;
   requestedMode: AccountMode;
   aiEnabledInStrategy: boolean;
-  onRefreshScan: () => Promise<void>;
+  onRefreshScan: (force?: boolean) => Promise<void>;
   onEnableOfflineSandbox: (enabled: boolean) => Promise<void>;
   onExecuteSymbol: (symbol: string) => Promise<{ executed: boolean; message: string }>;
   onRequestAiReview: (symbol: string) => Promise<AiAdvisoryResult>;
@@ -177,7 +179,7 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
 
           <button
             type="button"
-            onClick={onRefreshScan}
+            onClick={() => onRefreshScan(true)}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
           >
@@ -256,7 +258,7 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  filtered.map(({ spec, evaluation }) => {
+                  filtered.map(({ spec, evaluation, diagnostic }) => {
                     const isSelected = selectedItem?.spec.symbol === spec.symbol;
                     return (
                       <tr
@@ -296,13 +298,29 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                         <td className="px-2 py-2 text-right font-mono tabular-nums">
                           {evaluation.passedCount}/{evaluation.totalRules}
                         </td>
-                        <td className="px-3 py-2 text-right font-mono font-semibold">
+                        <td className="px-3 py-2 text-right font-mono">
                           {evaluation.signal === 'BUY' ? (
-                            <span className="text-emerald-600 dark:text-emerald-400">BUY</span>
+                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">BUY</span>
                           ) : evaluation.signal === 'SELL' ? (
-                            <span className="text-red-600 dark:text-red-400">SELL</span>
+                            <span className="font-semibold text-red-600 dark:text-red-400">SELL</span>
                           ) : (
-                            <span className="text-slate-400">WAIT</span>
+                            <span className="font-semibold text-slate-400">WAIT</span>
+                          )}
+                          {diagnostic && (
+                            <div
+                              className={`text-[10px] truncate max-w-[130px] ml-auto ${
+                                diagnostic.category === 'EXECUTED' || diagnostic.category === 'SIGNAL_READY_AUTO_DISARMED'
+                                  ? 'text-emerald-500'
+                                  : diagnostic.category === 'RISK_OR_MARGIN_REJECTION' || diagnostic.category === 'DUPLICATE_SIGNAL'
+                                    ? 'text-amber-500'
+                                    : diagnostic.category === 'MARKET_DATA_UNAVAILABLE' || diagnostic.category === 'EXECUTION_ERROR'
+                                      ? 'text-red-500'
+                                      : 'text-slate-500'
+                              }`}
+                              title={diagnostic.detail}
+                            >
+                              {diagnostic.label}
+                            </div>
                           )}
                         </td>
                       </tr>
@@ -370,16 +388,49 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                   </div>
                 </div>
 
-                {(selectedItem.cooldownStatus?.active || selectedItem.waitReason) && (
+                {(selectedItem.diagnostic || selectedItem.duplicateStatus?.duplicateBlocked || selectedItem.waitReason) && (
                   <div className="mt-3 px-3 py-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F17] text-xs space-y-1">
-                    {selectedItem.cooldownStatus?.active && (
-                      <div className="font-mono text-amber-500">
-                        Cooldown Lock: {selectedItem.cooldownStatus.reason}
+                    {selectedItem.diagnostic && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
+                        <span
+                          className={`font-semibold ${
+                            selectedItem.diagnostic.category === 'EXECUTED' ||
+                            selectedItem.diagnostic.category === 'SIGNAL_READY_AUTO_DISARMED'
+                              ? 'text-emerald-500'
+                              : selectedItem.diagnostic.category === 'MARKET_DATA_UNAVAILABLE' ||
+                                  selectedItem.diagnostic.category === 'EXECUTION_ERROR'
+                                ? 'text-red-500'
+                                : selectedItem.diagnostic.category === 'RISK_OR_MARGIN_REJECTION' ||
+                                    selectedItem.diagnostic.category === 'DUPLICATE_SIGNAL'
+                                  ? 'text-amber-500'
+                                  : 'text-blue-400'
+                          }`}
+                        >
+                          Execution Diagnostic: {selectedItem.diagnostic.label}
+                        </span>
+                        {selectedItem.diagnostic.nextCandleCloseSec && (
+                          <span className="text-[11px] text-slate-500">
+                            Next {selectedItem.evaluation.timeframe} Close:{' '}
+                            {new Date(selectedItem.diagnostic.nextCandleCloseSec * 1000)
+                              .toISOString()
+                              .slice(11, 16)}{' '}
+                            UTC
+                          </span>
+                        )}
                       </div>
                     )}
-                    {selectedItem.waitReason && (
-                      <div className="text-slate-600 dark:text-slate-400">
-                        {selectedItem.waitReason}
+                    <div className="text-slate-600 dark:text-slate-400">
+                      {selectedItem.diagnostic?.detail || selectedItem.waitReason}
+                    </div>
+                    {selectedItem.duplicateStatus && (
+                      <div
+                        className={`font-mono text-[11px] ${
+                          selectedItem.duplicateStatus.duplicateBlocked
+                            ? 'text-amber-500'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        Duplicate Guard: {selectedItem.duplicateStatus.reason}
                       </div>
                     )}
                   </div>
