@@ -21,6 +21,18 @@ if not exist ".venv" (
   call .venv\Scripts\activate.bat
 )
 
+python mt5_bridge.py --check-existing
+if %errorlevel%==0 (
+  echo Healthy authenticated Exness MT5 bridge is already running on http://127.0.0.1:8765.
+  pause
+  exit /b 0
+)
+if %errorlevel%==2 (
+  echo [ERROR] Port 8765 on 127.0.0.1 is occupied or returned an auth/health mismatch. Resolve the port conflict before starting.
+  pause
+  exit /b 1
+)
+
 echo Starting independent Exness MT5 bridge on http://127.0.0.1:8765 ...
 python mt5_bridge.py
 pause

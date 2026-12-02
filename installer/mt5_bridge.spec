@@ -5,6 +5,7 @@ from PyInstaller.utils.hooks import (
     collect_delvewheel_libs_directory,
     collect_dynamic_libs,
     collect_submodules,
+    copy_metadata,
 )
 
 block_cipher = None
@@ -19,6 +20,7 @@ hiddenimports = [
     'numpy._core._dtype_ctypes',
     'numpy._core._exceptions',
     'numpy._core._multiarray_tests',
+    'numpy._core.umath',
     'numpy.core',
     'numpy.core.multiarray',
     'numpy.core._multiarray_umath',
@@ -46,22 +48,28 @@ hiddenimports = [
     'uvicorn.lifespan.on',
 ]
 
-# Explicitly collect all NumPy submodules, C extensions (.pyd), data files, and Windows delvewheel DLLs
+# Explicitly collect all modules, compiled C extensions (.pyd), data files, DLLs, and package metadata
 for pkg in ('numpy', 'MetaTrader5', 'pydantic', 'pydantic_core', 'fastapi', 'starlette', 'uvicorn'):
     pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
     datas += pkg_datas
     binaries += pkg_binaries
     hiddenimports += pkg_hidden
 
+datas += copy_metadata('numpy')
+datas += copy_metadata('MetaTrader5')
+
 binaries += collect_dynamic_libs('numpy')
 binaries += collect_dynamic_libs('MetaTrader5')
-hiddenimports += collect_submodules('numpy._core')
+hiddenimports += collect_submodules('numpy')
+hiddenimports += collect_submodules('MetaTrader5')
 
 if sys.platform == 'win32':
     datas, binaries = collect_delvewheel_libs_directory('numpy', datas=datas, binaries=binaries)
 
 # Deduplicate while preserving order
 hiddenimports = list(dict.fromkeys(hiddenimports))
+datas = list(dict.fromkeys(datas))
+binaries = list(dict.fromkeys(binaries))
 
 a = Analysis(
     ['../bridge/mt5_bridge.py'],
@@ -82,14 +90,21 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='mt5_bridge',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
     console=False,
+)
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=False,
+    name='mt5_bridge',
 )

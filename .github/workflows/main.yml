@@ -51,7 +51,9 @@ jobs:
           $ErrorActionPreference = "Stop"
           $required = @(
             "release\ExnessConfluenceTerminal-Setup-1.0.0.exe",
-            "dist-bridge\mt5_bridge.exe",
+            "dist-bridge\mt5_bridge\mt5_bridge.exe",
+            "dist-bridge\mt5_bridge\_internal\numpy\_core",
+            "dist-bridge\mt5_bridge\_internal\MetaTrader5",
             "dist-runtime\node.exe",
             "dist-server\server.cjs",
             "dist-server\dist\index.html",
@@ -76,13 +78,15 @@ jobs:
 
           $instElectron = Join-Path $installDir "ExnessConfluenceTerminal.exe"
           $instBridge = Join-Path $installDir "resources\bridge\mt5_bridge.exe"
+          $instBridgeNumpy = Join-Path $installDir "resources\bridge\_internal\numpy\_core"
+          $instBridgeMt5 = Join-Path $installDir "resources\bridge\_internal\MetaTrader5"
           $instNode = Join-Path $installDir "resources\runtime\node.exe"
           $instServerDir = Join-Path $installDir "resources\server"
           $instServer = Join-Path $instServerDir "server.cjs"
           $instHtml = Join-Path $instServerDir "dist\index.html"
-          foreach ($p in @($instElectron, $instBridge, $instNode, $instServer, $instHtml)) {
+          foreach ($p in @($instElectron, $instBridge, $instBridgeNumpy, $instBridgeMt5, $instNode, $instServer, $instHtml)) {
             if (-not (Test-Path $p)) {
-              throw "Installed bundle missing file: $p"
+              throw "Installed bundle missing file or directory: $p"
             }
           }
 
@@ -168,6 +172,14 @@ jobs:
               if (Test-Path $bridgeStdout) { Write-Host "--- bridge stdout ---"; Get-Content $bridgeStdout }
               if (Test-Path $bridgeStderr) { Write-Host "--- bridge stderr ---"; Get-Content $bridgeStderr }
               throw "Installed mt5_bridge.exe /health?allow_offline=1 failed: $lastHealthErr"
+            }
+
+            # Confirm --check-existing detects healthy authenticated bridge cleanly (avoids duplicate Errno 10048 bind)
+            $dupCheck = Start-Process -FilePath $instBridge `
+              -ArgumentList "--port", "$ciBridgePort", "--check-existing" `
+              -Wait -PassThru -WindowStyle Hidden
+            if ($dupCheck.ExitCode -ne 0) {
+              throw "Expected mt5_bridge.exe --check-existing to exit 0 for healthy running bridge, got $($dupCheck.ExitCode)"
             }
 
             # Confirm raw token never leaked into bridge stdout/stderr logs

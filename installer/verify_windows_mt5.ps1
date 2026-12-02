@@ -10,11 +10,13 @@ Write-Host "=== Exness Confluence Terminal — Windows Standalone & MT5 IPC Veri
 
 $electronExe = Join-Path $InstallDir "ExnessConfluenceTerminal.exe"
 $bridgeExe = Join-Path $InstallDir "resources\bridge\mt5_bridge.exe"
+$bridgeNumpy = Join-Path $InstallDir "resources\bridge\_internal\numpy\_core"
+$bridgeMt5 = Join-Path $InstallDir "resources\bridge\_internal\MetaTrader5"
 $nodeExe = Join-Path $InstallDir "resources\runtime\node.exe"
 $serverEntry = Join-Path $InstallDir "resources\server\server.cjs"
 $uiIndex = Join-Path $InstallDir "resources\server\dist\index.html"
 
-foreach ($p in @($electronExe, $bridgeExe, $nodeExe, $serverEntry, $uiIndex)) {
+foreach ($p in @($electronExe, $bridgeExe, $bridgeNumpy, $bridgeMt5, $nodeExe, $serverEntry, $uiIndex)) {
     if (-not (Test-Path $p)) {
         throw "Missing installed runtime component: $p"
     }

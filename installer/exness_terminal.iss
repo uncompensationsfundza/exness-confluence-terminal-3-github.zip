@@ -30,7 +30,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\dist-electron\ExnessConfluenceTerminal-win32-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\dist-bridge\mt5_bridge.exe"; DestDir: "{app}\resources\bridge"; Flags: ignoreversion
+Source: "..\dist-bridge\mt5_bridge\*"; DestDir: "{app}\resources\bridge"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\dist-runtime\node.exe"; DestDir: "{app}\resources\runtime"; Flags: ignoreversion
 Source: "..\dist-server\*"; DestDir: "{app}\resources\server"; Flags: ignoreversion recursesubdirs createallsubdirs
 

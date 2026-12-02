@@ -57,14 +57,22 @@ Assert-LastExit "pre-bundle Python import verification"
 
 .\.venv-build\Scripts\pyinstaller --clean --noconfirm --distpath dist-bridge installer/mt5_bridge.spec
 Assert-LastExit "pyinstaller mt5_bridge.spec"
-if (-not (Test-Path "dist-bridge\mt5_bridge.exe")) {
-    throw "PyInstaller failed to produce dist-bridge\mt5_bridge.exe"
+$builtBridgeExe = "dist-bridge\mt5_bridge\mt5_bridge.exe"
+$builtBridgeInternal = "dist-bridge\mt5_bridge\_internal"
+if (-not (Test-Path $builtBridgeExe)) {
+    throw "PyInstaller failed to produce $builtBridgeExe"
+}
+if (-not (Test-Path (Join-Path $builtBridgeInternal "numpy\_core"))) {
+    throw "PyInstaller output missing NumPy _internal\numpy\_core directory"
+}
+if (-not (Test-Path (Join-Path $builtBridgeInternal "MetaTrader5"))) {
+    throw "PyInstaller output missing MetaTrader5 _internal\MetaTrader5 directory"
 }
 
 Write-Host "2b/6 Smoke-testing packaged mt5_bridge.exe (frozen imports + /health endpoint)..."
 $smokeJson = Join-Path $env:TEMP "mt5_bridge_smoke.json"
 if (Test-Path $smokeJson) { Remove-Item -Force $smokeJson }
-$selfTestProc = Start-Process -FilePath (Resolve-Path "dist-bridge\mt5_bridge.exe").Path `
+$selfTestProc = Start-Process -FilePath (Resolve-Path $builtBridgeExe).Path `
     -ArgumentList "--self-test", "--self-test-out", $smokeJson `
     -Wait -PassThru -WindowStyle Hidden
 if ($selfTestProc.ExitCode -ne 0 -or -not (Test-Path $smokeJson)) {
@@ -79,7 +87,7 @@ Write-Host ("Packaged frozen imports verified: numpy={0}, MetaTrader5={1}, fasta
 $smokePort = 18765
 $smokeToken = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Maximum 256) })
 $env:MT5_BRIDGE_TOKEN = $smokeToken
-$bridgeProc = Start-Process -FilePath (Resolve-Path "dist-bridge\mt5_bridge.exe").Path `
+$bridgeProc = Start-Process -FilePath (Resolve-Path $builtBridgeExe).Path `
     -ArgumentList "--port", "$smokePort" `
     -PassThru -WindowStyle Hidden
 try {

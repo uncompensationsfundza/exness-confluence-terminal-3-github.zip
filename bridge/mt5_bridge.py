@@ -775,6 +775,7 @@ def print_startup_banner(port: int, token: str, show_token: bool = False) -> Non
     print("=" * 72)
     print(" Exness Confluence Terminal - Independent Local MT5 Bridge")
     print("=" * 72)
+    print(f" Process PID        : {os.getpid()}")
     print(f" Local Bridge URL   : http://{BRIDGE_HOST}:{port}")
     print(f" Token File         : {get_token_file_path()}")
     print(f" MT5_BRIDGE_TOKEN   : {token_display}")
@@ -787,8 +788,36 @@ def print_startup_banner(port: int, token: str, show_token: bool = False) -> Non
     print("=" * 72, flush=True)
 
 
+def check_existing_bridge(port: int, token: str) -> int:
+    """Returns 0 if an authentic healthy bridge is already listening, 1 if port is free/unreachable, 2 if port conflict/auth mismatch."""
+    import urllib.error
+    import urllib.request
+
+    url = f"http://{BRIDGE_HOST}:{port}/health?allow_offline=1"
+    req = urllib.request.Request(url, headers={"X-Bridge-Token": token}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                print(
+                    f"[INFO] Existing authenticated MT5 bridge detected on http://{BRIDGE_HOST}:{port} "
+                    f"(status={data.get('status')}). Reusing existing bridge."
+                )
+                return 0
+            return 2
+    except urllib.error.HTTPError as err:
+        print(
+            f"[WARN] Port {BRIDGE_HOST}:{port} responded with HTTP {err.code} during pre-flight check (not reusing).",
+            file=sys.stderr,
+        )
+        return 2
+    except Exception:
+        return 1
+
+
 def run_packaged_self_test(out_path: Optional[str] = None) -> int:
     import importlib
+    import importlib.metadata as importlib_metadata
 
     required_modules = [
         "numpy",
@@ -803,21 +832,32 @@ def run_packaged_self_test(out_path: Optional[str] = None) -> int:
         mod = importlib.import_module(mod_name)
         loaded[mod_name] = getattr(mod, "__file__", "built-in")
 
-    # Exercise NumPy C extension & OpenBLAS runtime DLLs inside frozen executable
+    # Exercise NumPy array creation & dtypes inside frozen runtime
     arr = np.zeros(4, dtype=np.float64)
-    if float(arr.sum()) != 0.0:
+    arr2 = np.asarray([1.0, 2.0, 3.0], dtype=np.float64)
+    if float(arr.sum()) != 0.0 or float(arr2.sum()) != 6.0:
         raise RuntimeError("NumPy runtime array check failed")
     if not callable(getattr(mt5, "initialize", None)):
         raise RuntimeError("MetaTrader5.initialize missing")
 
+    metadata_versions = {}
+    for dist_name in ("numpy", "MetaTrader5"):
+        try:
+            metadata_versions[dist_name] = importlib_metadata.version(dist_name)
+        except Exception:
+            metadata_versions[dist_name] = "missing-metadata"
+
     report = {
         "ok": True,
+        "pid": os.getpid(),
         "python": sys.version,
         "executable": sys.executable,
+        "bundleDir": os.path.dirname(sys.executable),
         "frozen": bool(getattr(sys, "frozen", False)),
         "numpyVersion": getattr(np, "__version__", "unknown"),
         "mt5Version": getattr(mt5, "__version__", "unknown"),
         "fastapiVersion": getattr(fastapi, "__version__", "unknown"),
+        "metadata": metadata_versions,
         "appTitle": app.title,
         "modules": loaded,
     }
@@ -837,6 +877,7 @@ if __name__ == "__main__":
     parser.add_argument("--show-token", action="store_true", help="Display raw bridge token on interactive TTY only")
     parser.add_argument("--self-test", action="store_true", help="Verify frozen NumPy, MetaTrader5, and FastAPI imports and exit")
     parser.add_argument("--self-test-out", type=str, default=None, help="Optional JSON output path for --self-test")
+    parser.add_argument("--check-existing", action="store_true", help="Exit 0 if a healthy authenticated bridge is already listening on this port")
     args = parser.parse_args()
 
     if args.self_test:
@@ -844,6 +885,9 @@ if __name__ == "__main__":
 
     if args.rotate_token:
         BRIDGE_TOKEN = load_or_create_bridge_token(rotate=True)
+
+    if args.check_existing:
+        sys.exit(check_existing_bridge(args.port, BRIDGE_TOKEN))
 
     print_startup_banner(args.port, BRIDGE_TOKEN, show_token=args.show_token)
     uvicorn_kwargs = {
@@ -853,4 +897,13 @@ if __name__ == "__main__":
     }
     if getattr(sys, "frozen", False) or sys.stderr is None or sys.stdout is None:
         uvicorn_kwargs["log_config"] = None
-    uvicorn.run(app, **uvicorn_kwargs)
+    try:
+        uvicorn.run(app, **uvicorn_kwargs)
+    except OSError as bind_err:
+        err_msg = (
+            f"[ERROR] Failed to bind Exness MT5 Bridge (pid={os.getpid()}) on {BRIDGE_HOST}:{args.port}: "
+            f"{bind_err}. Another process is already using port {args.port}."
+        )
+        if sys.stderr is not None:
+            print(err_msg, file=sys.stderr, flush=True)
+        sys.exit(1)
