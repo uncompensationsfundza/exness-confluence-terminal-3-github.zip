@@ -295,25 +295,59 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                         <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
                           {evaluation.snapshot.adrConsumedPct.toFixed(0)}%
                         </td>
-                        <td className="px-2 py-2 text-right font-mono tabular-nums">
+                        <td className="px-2 py-2 text-right font-mono tabular-nums" title="Strict entry confluence rules met">
                           {evaluation.passedCount}/{evaluation.totalRules}
                         </td>
                         <td className="px-3 py-2 text-right font-mono">
-                          {evaluation.signal === 'BUY' ? (
-                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">BUY</span>
-                          ) : evaluation.signal === 'SELL' ? (
-                            <span className="font-semibold text-red-600 dark:text-red-400">SELL</span>
-                          ) : (
-                            <span className="font-semibold text-slate-400">WAIT</span>
-                          )}
+                          {(() => {
+                            const cat = diagnostic?.category;
+                            const isBlocked =
+                              cat === 'RISK_OR_MARGIN_REJECTION' ||
+                              cat === 'DUPLICATE_SIGNAL' ||
+                              cat === 'EXECUTION_ERROR';
+                            const isInsufficientData = cat === 'MARKET_DATA_UNAVAILABLE';
+                            const biasDir =
+                              evaluation.signal !== 'NONE'
+                                ? evaluation.signal
+                                : (evaluation.directionalBias?.direction ??
+                                  (evaluation.snapshot.htfBias === 'BEARISH' ? 'SELL' : 'BUY'));
+                            const biasScore =
+                              evaluation.signal !== 'NONE'
+                                ? evaluation.passedCount
+                                : (evaluation.directionalBias?.score ?? 0);
+                            const totalRules = evaluation.directionalBias?.totalRules ?? evaluation.totalRules;
+                            const isEntryReady =
+                              evaluation.signal !== 'NONE' && !isBlocked && !isInsufficientData;
+
+                            const colorClass = isInsufficientData
+                              ? 'text-amber-500'
+                              : isBlocked
+                                ? 'text-amber-500'
+                                : isEntryReady
+                                  ? biasDir === 'BUY'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-red-600 dark:text-red-400'
+                                  : biasDir === 'BUY'
+                                    ? 'text-emerald-600/80 dark:text-emerald-400/80'
+                                    : 'text-red-600/80 dark:text-red-400/80';
+
+                            return (
+                              <span className={`font-semibold ${colorClass}`}>
+                                {biasDir} {biasScore}/{totalRules}
+                              </span>
+                            );
+                          })()}
                           {diagnostic && (
                             <div
-                              className={`text-[10px] truncate max-w-[130px] ml-auto ${
-                                diagnostic.category === 'EXECUTED' || diagnostic.category === 'SIGNAL_READY_AUTO_DISARMED'
+                              className={`text-[10px] truncate max-w-[155px] ml-auto ${
+                                diagnostic.category === 'EXECUTED' ||
+                                diagnostic.category === 'SIGNAL_READY_AUTO_DISARMED'
                                   ? 'text-emerald-500'
-                                  : diagnostic.category === 'RISK_OR_MARGIN_REJECTION' || diagnostic.category === 'DUPLICATE_SIGNAL'
+                                  : diagnostic.category === 'RISK_OR_MARGIN_REJECTION' ||
+                                      diagnostic.category === 'DUPLICATE_SIGNAL'
                                     ? 'text-amber-500'
-                                    : diagnostic.category === 'MARKET_DATA_UNAVAILABLE' || diagnostic.category === 'EXECUTION_ERROR'
+                                    : diagnostic.category === 'MARKET_DATA_UNAVAILABLE' ||
+                                        diagnostic.category === 'EXECUTION_ERROR'
                                       ? 'text-red-500'
                                       : 'text-slate-500'
                               }`}
@@ -382,11 +416,81 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                       {executing
                         ? 'Validating & Routing...'
                         : selectedItem.evaluation.signal === 'NONE'
-                          ? 'No Valid Signal'
+                          ? 'Entry Not Eligible'
                           : `Execute ${selectedItem.evaluation.signal}`}
                     </button>
                   </div>
                 </div>
+
+                {/* Directional Bias vs Strict Entry Eligibility Strip */}
+                {(() => {
+                  const bias = selectedItem.evaluation.directionalBias;
+                  const cat = selectedItem.diagnostic?.category;
+                  const isDataWarn =
+                    cat === 'MARKET_DATA_UNAVAILABLE' ||
+                    (selectedItem.evaluation.dataQuality !== undefined &&
+                      (!selectedItem.evaluation.dataQuality.hasValidClosedBar ||
+                        !selectedItem.evaluation.dataQuality.warmupComplete));
+                  const isBlocked =
+                    cat === 'RISK_OR_MARGIN_REJECTION' ||
+                    cat === 'DUPLICATE_SIGNAL' ||
+                    cat === 'EXECUTION_ERROR';
+                  const entryEligible =
+                    selectedItem.evaluation.signal !== 'NONE' && !isDataWarn && !isBlocked;
+
+                  return (
+                    <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-2 text-xs font-mono">
+                      <div className="px-3 py-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F17] flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Directional Bias:</span>
+                        <span
+                          className={`font-semibold ${
+                            (bias?.direction ?? 'BUY') === 'BUY'
+                              ? 'text-emerald-500'
+                              : 'text-red-500'
+                          }`}
+                        >
+                          {bias
+                            ? `${bias.direction} ${bias.score}/${bias.totalRules} (BUY ${bias.buyScore} · SELL ${bias.sellScore})`
+                            : `${selectedItem.evaluation.snapshot.htfBias}`}
+                        </span>
+                      </div>
+                      <div className="px-3 py-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F17] flex items-center justify-between gap-2">
+                        <span className="text-slate-500">Entry Eligibility:</span>
+                        <span
+                          className={`font-semibold ${
+                            isDataWarn
+                              ? 'text-red-500'
+                              : isBlocked
+                                ? 'text-amber-500'
+                                : entryEligible
+                                  ? 'text-emerald-500'
+                                  : 'text-slate-400'
+                          }`}
+                        >
+                          {isDataWarn
+                            ? 'DATA WARNING (NO ENTRY)'
+                            : isBlocked
+                              ? 'BLOCKED'
+                              : entryEligible
+                                ? `ELIGIBLE (${selectedItem.evaluation.passedCount}/${selectedItem.evaluation.totalRules})`
+                                : `NOT ELIGIBLE (${selectedItem.evaluation.passedCount}/${selectedItem.evaluation.totalRules})`}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {(selectedItem.diagnostic?.category === 'MARKET_DATA_UNAVAILABLE' ||
+                  (selectedItem.evaluation.dataQuality &&
+                    (!selectedItem.evaluation.dataQuality.hasValidClosedBar ||
+                      !selectedItem.evaluation.dataQuality.warmupComplete))) && (
+                  <div className="mt-3 px-3 py-2 rounded-md border border-red-500/40 bg-red-500/10 text-xs text-red-400 font-mono">
+                    Market Data Quality Warning:{' '}
+                    {selectedItem.evaluation.dataQuality?.insufficientDataReason ||
+                      selectedItem.diagnostic?.detail ||
+                      'Candle history or live quote freshness is incomplete; trade execution is disabled.'}
+                  </div>
+                )}
 
                 {(selectedItem.diagnostic || selectedItem.duplicateStatus?.duplicateBlocked || selectedItem.waitReason) && (
                   <div className="mt-3 px-3 py-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F17] text-xs space-y-1">
@@ -408,15 +512,34 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                         >
                           Execution Diagnostic: {selectedItem.diagnostic.label}
                         </span>
-                        {selectedItem.diagnostic.nextCandleCloseSec && (
-                          <span className="text-[11px] text-slate-500">
-                            Next {selectedItem.evaluation.timeframe} Close:{' '}
-                            {new Date(selectedItem.diagnostic.nextCandleCloseSec * 1000)
-                              .toISOString()
-                              .slice(11, 16)}{' '}
-                            UTC
+                        <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
+                          <span>
+                            Last {selectedItem.evaluation.timeframe} Closed:{' '}
+                            {selectedItem.diagnostic.lastClosedBarSec
+                              ? `${new Date(selectedItem.diagnostic.lastClosedBarSec * 1000)
+                                  .toISOString()
+                                  .slice(0, 16)
+                                  .replace('T', ' ')} UTC`
+                              : selectedItem.evaluation.snapshot.closedBarTime > 0
+                                ? `${new Date(
+                                    selectedItem.evaluation.snapshot.closedBarTime * 1000
+                                  )
+                                    .toISOString()
+                                    .slice(0, 16)
+                                    .replace('T', ' ')} UTC`
+                                : 'none'}
                           </span>
-                        )}
+                          {selectedItem.diagnostic.nextCandleCloseSec && (
+                            <span>
+                              Next {selectedItem.evaluation.timeframe} Close:{' '}
+                              {new Date(selectedItem.diagnostic.nextCandleCloseSec * 1000)
+                                .toISOString()
+                                .slice(0, 16)
+                                .replace('T', ' ')}{' '}
+                              UTC
+                            </span>
+                          )}
+                        </div>
                       </div>
                     )}
                     <div className="text-slate-600 dark:text-slate-400">

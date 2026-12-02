@@ -412,14 +412,36 @@ def account():
 
 
 DEFAULT_STARTER_SYMBOLS = (
+    "XAUUSDm", "XAUUSD", "XAUUSDc", "XAUUSDz",
     "EURUSDm", "GBPUSDm", "USDJPYm", "USDCHFm", "AUDUSDm", "USDCADm", "NZDUSDm",
-    "EURJPYm", "GBPJPYm", "XAUUSDm", "XAGUSDm", "BTCUSDm", "US500m", "USOILm",
-    "EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "BTCUSD",
+    "EURJPYm", "GBPJPYm", "XAGUSDm", "BTCUSDm", "US500m", "USOILm",
+    "EURUSD", "GBPUSD", "USDJPY", "BTCUSD",
 )
 
 
+def is_xauusd_symbol(sym_info) -> bool:
+    name_upper = str(getattr(sym_info, "name", "") or "").upper()
+    if name_upper == "XAUUSD" or name_upper.startswith("XAUUSD"):
+        return True
+    base = str(getattr(sym_info, "currency_base", "") or "").upper()
+    profit = str(getattr(sym_info, "currency_profit", "") or "").upper()
+    return base == "XAU" and profit == "USD"
+
+
+def symbol_priority_key(sym_info) -> tuple:
+    name = str(getattr(sym_info, "name", "") or "")
+    name_upper = name.upper()
+    if is_xauusd_symbol(sym_info):
+        # Put exact XAUUSDm / XAUUSD / shortest XAUUSD match right at the top
+        return (0, len(name), name_upper)
+    for idx, starter in enumerate(DEFAULT_STARTER_SYMBOLS):
+        if name_upper == starter.upper():
+            return (1, idx, name_upper)
+    return (2, 0, name_upper)
+
+
 @app.get("/symbols", dependencies=[Depends(verify_local_auth)])
-def symbols(limit: int = Query(default=40, ge=1, le=500)):
+def symbols(limit: int = Query(default=60, ge=1, le=500)):
     with MT5_IPC_LOCK:
         ensure_mt5_initialized()
         term = mt5.terminal_info()
@@ -436,11 +458,31 @@ def symbols(limit: int = Query(default=40, ge=1, le=500)):
             )
 
         tradable = [s for s in all_syms if s.trade_mode != mt5.SYMBOL_TRADE_MODE_DISABLED]
-        visible_syms = sorted([s for s in tradable if s.visible], key=lambda item: item.name)
+        visible_syms = [s for s in tradable if s.visible]
         hidden_by_name = {s.name: s for s in tradable if not s.visible}
+        newly_selected = False
 
-        # Only auto-select a curated core set when Market Watch has fewer than 12 visible symbols.
-        # Avoid activating 25+ cold alphabetical broker symbols per scan which blocks MT5 IPC.
+        # Always guarantee at least one live Exness XAUUSD* symbol is selected & visible in Market Watch
+        # regardless of broker suffix (e.g., XAUUSDm, XAUUSD, XAUUSDc, XAUUSDz) or Market Watch size.
+        visible_xau = [s for s in visible_syms if is_xauusd_symbol(s)]
+        if not visible_xau:
+            hidden_xau = sorted(
+                [s for s in tradable if not s.visible and is_xauusd_symbol(s)],
+                key=lambda item: (
+                    0 if item.trade_mode == mt5.SYMBOL_TRADE_MODE_FULL else 1,
+                    len(item.name),
+                    item.name.upper(),
+                ),
+            )
+            for xau_cand in hidden_xau:
+                if mt5.symbol_select(xau_cand.name, True):
+                    newly_selected = True
+                    hidden_by_name.pop(xau_cand.name, None)
+                    refreshed = mt5.symbol_info(xau_cand.name) or xau_cand
+                    visible_syms.append(refreshed)
+                    break
+
+        # Auto-select curated starter majors when Market Watch has fewer than 12 visible symbols.
         auto_selected = 0
         if len(visible_syms) < 12:
             for starter_name in DEFAULT_STARTER_SYMBOLS:
@@ -448,20 +490,35 @@ def symbols(limit: int = Query(default=40, ge=1, le=500)):
                     break
                 if starter_name in hidden_by_name:
                     if mt5.symbol_select(starter_name, True):
+                        newly_selected = True
                         auto_selected += 1
-                        visible_syms.append(hidden_by_name.pop(starter_name))
+                        s_added = hidden_by_name.pop(starter_name)
+                        visible_syms.append(mt5.symbol_info(s_added.name) or s_added)
 
             if len(visible_syms) < 12:
                 for s in sorted(hidden_by_name.values(), key=lambda item: item.name):
                     if len(visible_syms) >= 12:
                         break
                     if mt5.symbol_select(s.name, True):
-                        visible_syms.append(s)
+                        newly_selected = True
+                        visible_syms.append(mt5.symbol_info(s.name) or s)
+
+        if newly_selected:
+            # Allow MT5 terminal one brief moment to populate initial live quotes for newly selected symbols
+            time.sleep(0.15)
+
+        # Deduplicate and sort with XAUUSD* & core majors prioritized before alphabetical remainder
+        unique_visible = {s.name: s for s in visible_syms}
+        ordered_visible = sorted(unique_visible.values(), key=symbol_priority_key)
 
         fetched_at_ms = int(time.time() * 1000)
         results = []
-        for s in visible_syms:
+        xauusd_symbols = []
+        for s in ordered_visible:
             tick = mt5.symbol_info_tick(s.name)
+            if (tick is None or tick.bid <= 0 or tick.ask <= 0) and is_xauusd_symbol(s):
+                time.sleep(0.15)
+                tick = mt5.symbol_info_tick(s.name)
             if tick is None or tick.bid <= 0 or tick.ask <= 0:
                 continue
             trade_mode = (
@@ -472,6 +529,9 @@ def symbols(limit: int = Query(default=40, ge=1, le=500)):
                 else "DISABLED"
             )
             margin_init = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY, s.name, 1.0, tick.ask) or 0.0
+            tick_ms = int(getattr(tick, "time_msc", 0) or 0) or (int(getattr(tick, "time", 0) or 0) * 1000)
+            if is_xauusd_symbol(s):
+                xauusd_symbols.append(s.name)
             results.append(
                 {
                     "symbol": s.name,
@@ -490,7 +550,7 @@ def symbols(limit: int = Query(default=40, ge=1, le=500)):
                     "spreadPoints": int(s.spread),
                     "bid": float(tick.bid),
                     "ask": float(tick.ask),
-                    "tickTimestampMs": int(tick.time_msc),
+                    "tickTimestampMs": tick_ms,
                     "tickTimeSec": int(tick.time),
                     "bridgeFetchedAtMs": fetched_at_ms,
                     "tradeMode": trade_mode,
@@ -504,8 +564,9 @@ def symbols(limit: int = Query(default=40, ge=1, le=500)):
 
         return {
             "symbols": results,
+            "xauusdSymbols": xauusd_symbols,
             "totalBrokerSymbols": len(all_syms),
-            "marketWatchVisibleCount": len(visible_syms),
+            "marketWatchVisibleCount": len(unique_visible),
             "accountLogin": int(acc.login),
             "accountServer": str(acc.server),
             "accountTradeMode": map_trade_mode(acc.trade_mode),
@@ -564,27 +625,58 @@ def candles(
         tf_sec = TF_SECONDS[timeframe]
         now_sec = int(time.time())
         fetched_at_ms = int(time.time() * 1000)
+
+        # Normalize broker bar timestamps to true UTC if broker server clock has a timezone offset.
+        # Exness MT5 runs at UTC+0 (offset=0), while snapping >=10m offsets to 15m increments avoids network jitter.
+        tick = mt5.symbol_info_tick(symbol)
+        server_offset_sec = 0
+        if tick is not None and int(getattr(tick, "time", 0) or 0) > 0:
+            raw_diff = int(tick.time) - now_sec
+            if abs(raw_diff) >= 600:
+                server_offset_sec = int(round(raw_diff / 900.0) * 900)
+
+        normalized_by_time: Dict[int, dict] = {}
+        for r in rates:
+            raw_bar_time = int(r["time"])
+            utc_bar_time = raw_bar_time - server_offset_sec
+            normalized_by_time[utc_bar_time] = {
+                "time": utc_bar_time,
+                "open": float(r["open"]),
+                "high": float(r["high"]),
+                "low": float(r["low"]),
+                "close": float(r["close"]),
+                "tickVolume": int(r["tick_volume"]),
+                "spreadPoints": int(r["spread"]),
+            }
+
+        sorted_times = sorted(normalized_by_time.keys())
         out = []
-        for idx, r in enumerate(rates):
-            bar_time = int(r["time"])
-            is_closed = idx < len(rates) - 1 and (bar_time + tf_sec <= now_sec + 5)
-            out.append(
-                {
-                    "time": bar_time,
-                    "open": float(r["open"]),
-                    "high": float(r["high"]),
-                    "low": float(r["low"]),
-                    "close": float(r["close"]),
-                    "tickVolume": int(r["tick_volume"]),
-                    "spreadPoints": int(r["spread"]),
-                    "isClosed": bool(is_closed),
-                }
+        last_idx = len(sorted_times) - 1
+        for idx, bar_time in enumerate(sorted_times):
+            row = normalized_by_time[bar_time]
+            # A bar is closed if its timeframe window has already finished in UTC, or if a newer bar has opened after it
+            is_closed = (bar_time + tf_sec <= now_sec - 2) or (
+                idx < last_idx and (bar_time + tf_sec <= now_sec + 5)
             )
+            row["isClosed"] = bool(is_closed)
+            out.append(row)
+
+        closed_bars = [c for c in out if c["isClosed"]]
+        latest_closed_bar_time = closed_bars[-1]["time"] if closed_bars else None
+        latest_bar_time = out[-1]["time"] if out else None
+        next_boundary_time = ((now_sec // tf_sec) + 1) * tf_sec
+
         return {
             "symbol": symbol,
             "timeframe": timeframe,
+            "timeframeSec": tf_sec,
             "count": len(out),
+            "closedCount": len(closed_bars),
             "visible": bool(sym_info.visible),
+            "serverOffsetSec": server_offset_sec,
+            "latestClosedBarTime": latest_closed_bar_time,
+            "latestBarTime": latest_bar_time,
+            "nextBoundaryTime": next_boundary_time,
             "accountLogin": int(acc.login),
             "accountServer": str(acc.server),
             "accountTradeMode": map_trade_mode(acc.trade_mode),

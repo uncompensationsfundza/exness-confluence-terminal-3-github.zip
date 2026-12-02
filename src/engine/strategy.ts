@@ -19,6 +19,7 @@ import {
   computeSMA,
   detectEngulfingWithVolume,
 } from './indicators';
+import { timeframeToSeconds } from './exnessCatalog';
 
 export const DEFAULT_STRATEGY_CONFIG: StrategyConfig = {
   executionTimeframe: 'H1',
@@ -84,6 +85,97 @@ export function evaluateConfluenceAtBar(params: {
   const { spec, execCandles, evalIdx, htfCandles, h1Candles, d1Candles, config } = params;
   const nowMs = params.nowMs ?? Date.now();
   const closedExec = execCandles.slice(0, evalIdx + 1).filter((c) => c.isClosed);
+  const requiredClosedBars = Math.max(config.emaSlowPeriod, config.smaConfirmPeriod) + 1;
+
+  if (closedExec.length === 0) {
+    const emptySnapshot: IndicatorSnapshot = {
+      closedBarTime: 0,
+      closedBarClose: spec.bid || 0,
+      emaFast: NaN,
+      emaFastPrev: NaN,
+      emaSlow: NaN,
+      emaSlowPrev: NaN,
+      emaMacro: NaN,
+      smaConfirm: NaN,
+      atr: 0,
+      htfEmaFast: NaN,
+      htfEmaSlow: NaN,
+      htfSmaConfirm: NaN,
+      htfBias: 'NEUTRAL',
+      hourlyPivots: computeHourlyPivotPoints(h1Candles, Math.floor(nowMs / 1000)),
+      dailyPivots: computeDailyPivotPoints(d1Candles, Math.floor(nowMs / 1000)),
+      dailyRangeBox: computeDailyRangeBox([], d1Candles, Math.floor(nowMs / 1000), spec.bid || 0),
+      adr: 0,
+      adrConsumedPct: 0,
+      bodyMomentum: {
+        lookback: 0,
+        bullBodySum: 0,
+        bearBodySum: 0,
+        totalBodySum: 0,
+        bullSharePct: 50,
+        netRatio: 0,
+        dominantSide: 'NEUTRAL',
+      },
+      engulfing: {
+        type: 'NONE',
+        candleTime: 0,
+        candleVolume: 0,
+        priorFiveVolumes: [],
+        maxPriorFiveVolume: 0,
+        volumeExceedsAllFive: false,
+        bodyEngulfed: false,
+        barHigh: 0,
+        barLow: 0,
+        barOpen: 0,
+        barClose: 0,
+      },
+    };
+    const reason = `No completed ${config.executionTimeframe} candle available yet for ${spec.symbol} (0/${requiredClosedBars} closed bars).`;
+    return {
+      symbol: spec.symbol,
+      timeframe: config.executionTimeframe,
+      contextTimeframe: config.contextTimeframe,
+      evaluatedAtMs: nowMs,
+      signal: 'NONE',
+      passedCount: 0,
+      totalRules: 9,
+      rules: [
+        {
+          id: 'CLOSED_CANDLE',
+          label: 'Closed-Candle Confirmation',
+          category: 'PATTERN',
+          passed: false,
+          required: `${requiredClosedBars} closed ${config.executionTimeframe} bars`,
+          actual: '0 closed bars',
+          detail: reason,
+        },
+      ],
+      entryPrice: null,
+      stopLoss: null,
+      takeProfit: null,
+      stopDistancePoints: null,
+      invalidationSummary: reason,
+      exitPlanSummary: 'Waiting for complete market history.',
+      snapshot: emptySnapshot,
+      dataQuality: {
+        hasValidClosedBar: false,
+        warmupComplete: false,
+        closedBarsAvailable: 0,
+        requiredClosedBars,
+        insufficientDataReason: reason,
+      },
+      directionalBias: {
+        direction: 'BUY',
+        score: 0,
+        buyScore: 0,
+        sellScore: 0,
+        totalRules: 9,
+        entryEligible: false,
+        basis: 'Data warning: 0 closed bars available',
+      },
+    };
+  }
+
   const bar = closedExec[closedExec.length - 1];
   const closes = closedExec.map((c) => c.close);
 
@@ -104,8 +196,10 @@ export function evaluateConfluenceAtBar(params: {
   const smaConfirm = smaConfirmSeries[lastIdx];
   const atr = Number.isFinite(atrSeries[lastIdx]) ? atrSeries[lastIdx] : (bar.high - bar.low);
 
-  // Higher-timeframe context strictly closed before current bar close/open
-  const htfClosed = htfCandles.filter((c) => c.isClosed && c.time <= bar.time);
+  // Higher-timeframe context strictly closed on or before current execution bar close boundary (zero lookahead)
+  const execCloseTime = bar.time + timeframeToSeconds(config.executionTimeframe);
+  const htfSec = timeframeToSeconds(config.contextTimeframe);
+  const htfClosed = htfCandles.filter((c) => c.isClosed && c.time + htfSec <= execCloseTime);
   const htfCloses = htfClosed.map((c) => c.close);
   const htfEmaFastArr = computeEMA(htfCloses, config.emaFastPeriod);
   const htfEmaSlowArr = computeEMA(htfCloses, config.emaSlowPeriod);
@@ -392,6 +486,106 @@ export function evaluateConfluenceAtBar(params: {
     config.enableTrailingStop ? `Trailing @ +${config.trailingStartR.toFixed(2)}R (${config.trailingStepR.toFixed(2)}R step)` : 'Trail Off'
   }`;
 
+  const warmupComplete =
+    lastIdx >= Math.max(config.emaSlowPeriod, config.smaConfirmPeriod) &&
+    htfClosed.length >= Math.max(config.emaSlowPeriod, config.smaConfirmPeriod);
+  const insufficientDataReason =
+    lastIdx < Math.max(config.emaSlowPeriod, config.smaConfirmPeriod)
+      ? `Insufficient closed ${config.executionTimeframe} candles (${closedExec.length}/${requiredClosedBars} required for EMA${config.emaSlowPeriod}/SMA${config.smaConfirmPeriod}).`
+      : htfClosed.length < Math.max(config.emaSlowPeriod, config.smaConfirmPeriod)
+        ? `Insufficient closed ${config.contextTimeframe} context candles (${htfClosed.length}/${requiredClosedBars} required for HTF trend context).`
+        : null;
+
+  // Directional Bias Scoring across all 9 strategy criteria (purely informational; never authorizes entry without allPassed)
+  const closedGateOk = bar.isClosed === true && lastIdx >= Math.max(config.emaSlowPeriod, config.smaConfirmPeriod);
+  const bullEngulfOk = engulfing.type === 'BULLISH_ENGULFING' && engulfing.bodyEngulfed;
+  const bearEngulfOk = engulfing.type === 'BEARISH_ENGULFING' && engulfing.bodyEngulfed;
+  const bullVolOk = engulfing.type === 'BULLISH_ENGULFING' && engulfing.volumeExceedsAllFive;
+  const bearVolOk = engulfing.type === 'BEARISH_ENGULFING' && engulfing.volumeExceedsAllFive;
+  const htfBullOk = htfBias === 'BULLISH';
+  const htfBearOk = htfBias === 'BEARISH';
+
+  // Directional pivot assessment per side using actual SL/entry if candidateDir matches, else candle/ATR risk envelope
+  const fallbackRiskDist = Math.max(
+    (bar.high - bar.low) + buffer,
+    atr * (1 + config.slAtrBufferMultiplier),
+    spec.point * Math.max(10, spec.stopsLevel)
+  );
+  const buyRefEntry = spec.ask > 0 ? spec.ask : bar.close;
+  const buyRiskDist = candidateDir === 'BUY' && entryPrice !== null && stopLoss !== null
+    ? entryPrice - stopLoss
+    : fallbackRiskDist;
+  const nextBuyRes = [activePivots.r1, activePivots.r2, activePivots.r3].find((lvl) => lvl > buyRefEntry) ?? activePivots.r3;
+  const buyRoomR = buyRiskDist > 0 ? (nextBuyRes - buyRefEntry) / buyRiskDist : 0;
+  const buyPivotOk = (bar.close >= activePivots.pp || bar.close >= activePivots.s1) && buyRoomR >= config.minPivotRoomR;
+
+  const sellRefEntry = spec.bid > 0 ? spec.bid : bar.close;
+  const sellRiskDist = candidateDir === 'SELL' && entryPrice !== null && stopLoss !== null
+    ? stopLoss - entryPrice
+    : fallbackRiskDist;
+  const nextSellSup = [activePivots.s1, activePivots.s2, activePivots.s3].find((lvl) => lvl < sellRefEntry) ?? activePivots.s3;
+  const sellRoomR = sellRiskDist > 0 ? (sellRefEntry - nextSellSup) / sellRiskDist : 0;
+  const sellPivotOk = (bar.close <= activePivots.pp || bar.close <= activePivots.r1) && sellRoomR >= config.minPivotRoomR;
+
+  const buyRangeOk = adrNotExhausted && (!config.requireDailyRangePositionFilter || dailyRangeBox.positionPct <= 88);
+  const sellRangeOk = adrNotExhausted && (!config.requireDailyRangePositionFilter || dailyRangeBox.positionPct >= 12);
+
+  const buyScore = [
+    closedGateOk,
+    bullEngulfOk,
+    bullVolOk,
+    emaBull,
+    smaBull,
+    htfBullOk,
+    momentumBull,
+    buyPivotOk,
+    buyRangeOk,
+  ].filter(Boolean).length;
+
+  const sellScore = [
+    closedGateOk,
+    bearEngulfOk,
+    bearVolOk,
+    emaBear,
+    smaBear,
+    htfBearOk,
+    momentumBear,
+    sellPivotOk,
+    sellRangeOk,
+  ].filter(Boolean).length;
+
+  let biasDir: TradeDirection;
+  if (allPassed && candidateDir) {
+    biasDir = candidateDir;
+  } else if (buyScore > sellScore) {
+    biasDir = 'BUY';
+  } else if (sellScore > buyScore) {
+    biasDir = 'SELL';
+  } else if (htfBias === 'BULLISH') {
+    biasDir = 'BUY';
+  } else if (htfBias === 'BEARISH') {
+    biasDir = 'SELL';
+  } else if (emaBull && !emaBear) {
+    biasDir = 'BUY';
+  } else if (emaBear && !emaBull) {
+    biasDir = 'SELL';
+  } else if (Number.isFinite(emaFast) && Number.isFinite(emaSlow) && emaFast !== emaSlow) {
+    biasDir = emaFast > emaSlow ? 'BUY' : 'SELL';
+  } else if (bodyMomentum.netRatio !== 0) {
+    biasDir = bodyMomentum.netRatio > 0 ? 'BUY' : 'SELL';
+  } else {
+    biasDir = bar.close >= bar.open ? 'BUY' : 'SELL';
+  }
+
+  const biasScore = biasDir === 'BUY' ? buyScore : sellScore;
+  const basisParts = [
+    `${config.contextTimeframe} ${htfBias}`,
+    Number.isFinite(emaFast) && Number.isFinite(emaSlow)
+      ? (emaFast >= emaSlow ? `EMA${config.emaFastPeriod}>EMA${config.emaSlowPeriod}` : `EMA${config.emaFastPeriod}<EMA${config.emaSlowPeriod}`)
+      : 'EMA warming',
+    `BUY ${buyScore}/${rules.length} vs SELL ${sellScore}/${rules.length}`,
+  ];
+
   return {
     symbol: spec.symbol,
     timeframe: config.executionTimeframe,
@@ -408,5 +602,21 @@ export function evaluateConfluenceAtBar(params: {
     invalidationSummary,
     exitPlanSummary,
     snapshot,
+    dataQuality: {
+      hasValidClosedBar: bar.isClosed === true,
+      warmupComplete,
+      closedBarsAvailable: closedExec.length,
+      requiredClosedBars,
+      insufficientDataReason,
+    },
+    directionalBias: {
+      direction: biasDir,
+      score: biasScore,
+      buyScore,
+      sellScore,
+      totalRules: rules.length,
+      entryEligible: allPassed,
+      basis: basisParts.join(' · '),
+    },
   };
 }

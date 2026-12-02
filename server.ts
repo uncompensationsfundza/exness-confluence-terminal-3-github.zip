@@ -809,11 +809,12 @@ async function getMarketUniverse(): Promise<{
     try {
       res = await fetchFromBridge<{
         symbols: ExnessSymbolSpec[];
+        xauusdSymbols?: string[];
         bridgeFetchedAtMs?: number;
         accountLogin?: number;
         accountServer?: string;
         accountTradeMode?: AccountMode;
-      }>('/symbols?limit=40', undefined, 25000, { retries: 1 });
+      }>('/symbols?limit=60', undefined, 25000, { retries: 1 });
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'MT5 bridge /symbols retrieval failed';
@@ -879,12 +880,13 @@ interface CachedCandleSeries {
   utcBucket: number;
   latestClosedTime: number;
   fetchedAtMs: number;
+  retryAfterMs?: number;
   candles: Candle[];
 }
 
 const candleSeriesCache = new Map<string, CachedCandleSeries>();
-// Tracks latest closed bar time already evaluated per (symbol, timeframe, strategySignature)
-// to cleanly distinguish initial "No valid strategy setup" vs subsequent "Waiting for a new timeframe candle".
+// Tracks latest closed bar time evaluated by the automated scanner per (symbol, timeframe, strategySignature)
+// so each genuinely new completed candle is processed once while still allowing immediate evaluation of un-evaluated valid bars.
 const evaluatedClosedBarByKey = new Map<string, number>();
 
 function getTimeframeBucket(tf: Timeframe, nowSec = Math.floor(Date.now() / 1000)): number {
@@ -897,111 +899,160 @@ function getNextCandleCloseTime(tf: Timeframe, nowSec = Math.floor(Date.now() / 
   return (Math.floor(nowSec / tfSec) + 1) * tfSec;
 }
 
+function formatUtcTimestamp(unixSec: number | null | undefined): string {
+  if (!unixSec || !Number.isFinite(unixSec) || unixSec <= 0) return 'none';
+  return `${new Date(unixSec * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+}
+
 function buildDiagnosticForSetup(params: {
   evaluation: SignalEvaluation;
+  strategyName?: string;
   conditionsFailed: string[];
   duplicateStatus: DuplicateSignalStatus;
   priorEvaluatedClosedBarTime?: number;
   riskEval?: ReturnType<typeof evaluateRiskAndSize>;
   autoTradeArmed: boolean;
   emergencyStopped: boolean;
+  quoteStaleReason?: string | null;
 }): NonExecutionDiagnostic {
   const {
     evaluation,
+    strategyName,
     conditionsFailed,
     duplicateStatus,
-    priorEvaluatedClosedBarTime,
     riskEval,
     autoTradeArmed,
     emergencyStopped,
+    quoteStaleReason,
   } = params;
   const tf = evaluation.timeframe;
+  const stratLabel = strategyName || `ExnessConfluence (${tf}/${evaluation.contextTimeframe})`;
+  const closedBarSec = evaluation.snapshot.closedBarTime > 0 ? evaluation.snapshot.closedBarTime : null;
   const nextCloseSec = getNextCandleCloseTime(tf);
-  const nextCloseUtc = new Date(nextCloseSec * 1000).toISOString().slice(11, 16);
-  const closedBarUtc = new Date(evaluation.snapshot.closedBarTime * 1000)
-    .toISOString()
-    .slice(11, 16);
+  const closedBarFullUtc = formatUtcTimestamp(closedBarSec);
+  const nextCloseFullUtc = formatUtcTimestamp(nextCloseSec);
+  const bias = evaluation.directionalBias;
+  const biasTag = bias
+    ? `Bias ${bias.direction} ${bias.score}/${bias.totalRules} (${bias.basis})`
+    : `HTF ${evaluation.snapshot.htfBias}`;
 
+  // 1. Data Warning: Insufficient/incomplete market history or stale quote
+  if (evaluation.dataQuality && (!evaluation.dataQuality.hasValidClosedBar || !evaluation.dataQuality.warmupComplete)) {
+    const reason =
+      evaluation.dataQuality.insufficientDataReason ||
+      `Incomplete ${tf} history (${evaluation.dataQuality.closedBarsAvailable}/${evaluation.dataQuality.requiredClosedBars} closed bars).`;
+    return {
+      category: 'MARKET_DATA_UNAVAILABLE',
+      label: 'Data Warning: Insufficient history',
+      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · ${biasTag} · ${reason} Last completed candle: ${closedBarFullUtc}. Next ${tf} boundary: ${nextCloseFullUtc}.`,
+      lastClosedBarSec: closedBarSec,
+      nextCandleCloseSec: nextCloseSec,
+      strategyName: stratLabel,
+    };
+  }
+
+  if (quoteStaleReason) {
+    return {
+      category: 'MARKET_DATA_UNAVAILABLE',
+      label: 'Data Warning: Stale quote',
+      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · ${biasTag} · ${quoteStaleReason} Last completed candle: ${closedBarFullUtc}. Next ${tf} boundary: ${nextCloseFullUtc}.`,
+      lastClosedBarSec: closedBarSec,
+      nextCandleCloseSec: nextCloseSec,
+      strategyName: stratLabel,
+    };
+  }
+
+  // 2. Bias Only (Not Entry Eligible): Valid completed candle evaluated, 9/9 entry conditions not met
   if (evaluation.signal === 'NONE') {
     if (duplicateStatus.duplicateBlocked) {
       return {
         category: 'DUPLICATE_SIGNAL',
-        label: 'Duplicate signal',
-        detail: `${duplicateStatus.reason}. Next bar closes ${nextCloseUtc} UTC.`,
+        label: 'Blocked: Duplicate / bar traded',
+        detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · ${biasTag} · ${duplicateStatus.reason}. Last completed candle: ${closedBarFullUtc}. Next ${tf} boundary: ${nextCloseFullUtc}.`,
+        lastClosedBarSec: closedBarSec,
         nextCandleCloseSec: nextCloseSec,
+        strategyName: stratLabel,
       };
     }
 
-    const alreadyEvaluatedThisClosedBar =
-      priorEvaluatedClosedBarTime !== undefined &&
-      priorEvaluatedClosedBarTime === evaluation.snapshot.closedBarTime;
-
-    if (alreadyEvaluatedThisClosedBar) {
-      return {
-        category: 'WAITING_NEW_CANDLE',
-        label: 'Waiting for a new timeframe candle',
-        detail: `Waiting for ${tf} candle close at ${nextCloseUtc} UTC; closed bar ${closedBarUtc} UTC had no valid setup (${conditionsFailed.slice(0, 2).join('; ')}).`,
-        nextCandleCloseSec: nextCloseSec,
-      };
-    }
+    const failedSummary =
+      conditionsFailed.length > 0
+        ? conditionsFailed.slice(0, 3).join('; ')
+        : 'Strategy confluence conditions not satisfied';
 
     return {
       category: 'NO_VALID_SETUP',
-      label: 'No valid strategy setup',
-      detail: `Closed ${tf} bar (${closedBarUtc} UTC) failed ${conditionsFailed.length} rule(s): ${conditionsFailed.join('; ')}`,
+      label: 'Bias Only · Not Eligible',
+      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · ${biasTag} (Entry Not Eligible: ${evaluation.passedCount}/${evaluation.totalRules} strict rules met on ${closedBarFullUtc}; unmet: ${failedSummary}). Next ${tf} boundary: ${nextCloseFullUtc}.`,
+      lastClosedBarSec: closedBarSec,
       nextCandleCloseSec: nextCloseSec,
+      strategyName: stratLabel,
     };
   }
 
+  // 3. Blocked: Identifiable risk, spread, margin, mode, or duplicate execution restriction
   if (riskEval && !riskEval.approved) {
     if (riskEval.duplicateStatus.duplicateBlocked) {
       return {
         category: 'DUPLICATE_SIGNAL',
-        label: 'Duplicate signal',
-        detail: riskEval.duplicateStatus.reason,
+        label: 'Blocked: Duplicate / open position',
+        detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · ${biasTag} · ${riskEval.duplicateStatus.reason}. Last completed candle: ${closedBarFullUtc}. Next ${tf} boundary: ${nextCloseFullUtc}.`,
+        lastClosedBarSec: closedBarSec,
         nextCandleCloseSec: nextCloseSec,
+        strategyName: stratLabel,
       };
     }
     const failedIds = new Set(riskEval.checks.filter((c) => !c.passed).map((c) => c.id));
     if (failedIds.has('STALE_PRICE_CHECK') || failedIds.has('BRIDGE_HEARTBEAT')) {
       return {
         category: 'MARKET_DATA_UNAVAILABLE',
-        label: 'Market data unavailable',
-        detail: riskEval.rejectionReason || 'Market quote stale or MT5 bridge unavailable.',
+        label: 'Data Warning: Stale / offline quote',
+        detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · ${biasTag} · ${riskEval.rejectionReason || 'Market quote stale or MT5 bridge unavailable.'} Last completed candle: ${closedBarFullUtc}. Next ${tf} boundary: ${nextCloseFullUtc}.`,
+        lastClosedBarSec: closedBarSec,
         nextCandleCloseSec: nextCloseSec,
+        strategyName: stratLabel,
       };
     }
     return {
       category: 'RISK_OR_MARGIN_REJECTION',
-      label: 'Risk or margin rejection',
-      detail: riskEval.rejectionReason || 'Rejected by risk or margin safeguard.',
+      label: 'Blocked: Risk / spread / margin',
+      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · ${evaluation.signal} setup on ${closedBarFullUtc} blocked by ${riskEval.rejectionReason || 'risk/margin safeguard'}. Next ${tf} boundary: ${nextCloseFullUtc}.`,
+      lastClosedBarSec: closedBarSec,
       nextCandleCloseSec: nextCloseSec,
+      strategyName: stratLabel,
     };
   }
 
   if (emergencyStopped) {
     return {
       category: 'RISK_OR_MARGIN_REJECTION',
-      label: 'Risk or margin rejection',
-      detail: 'Emergency Stop is engaged; all autonomous entries halted.',
+      label: 'Blocked: Emergency Stop',
+      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · Emergency Stop is engaged; ${evaluation.signal} setup on ${closedBarFullUtc} halted. Next ${tf} boundary: ${nextCloseFullUtc}.`,
+      lastClosedBarSec: closedBarSec,
       nextCandleCloseSec: nextCloseSec,
+      strategyName: stratLabel,
     };
   }
 
+  // 4. Entry Ready (Auto-Trade Off) or Executed
   if (!autoTradeArmed) {
     return {
       category: 'SIGNAL_READY_AUTO_DISARMED',
-      label: 'Valid setup ready (Auto-Trade disarmed)',
-      detail: `${evaluation.signal} setup confirmed on ${tf} bar ${closedBarUtc} UTC; enable Auto-Trade or execute manually.`,
+      label: `${evaluation.signal}: Entry Ready (Auto Off)`,
+      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · Valid ${evaluation.signal} (9/9) confirmed on completed candle ${closedBarFullUtc} (Auto-Trade disarmed; manual execution ready). Next ${tf} boundary: ${nextCloseFullUtc}.`,
+      lastClosedBarSec: closedBarSec,
       nextCandleCloseSec: nextCloseSec,
+      strategyName: stratLabel,
     };
   }
 
   return {
     category: 'EXECUTED',
-    label: 'Executed',
-    detail: `Confirmed ${evaluation.signal} setup on closed ${tf} bar ${closedBarUtc} UTC.`,
+    label: `${evaluation.signal}: Entry Executed`,
+    detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · Confirmed ${evaluation.signal} (9/9) setup executed on completed candle ${closedBarFullUtc}. Next ${tf} boundary: ${nextCloseFullUtc}.`,
+    lastClosedBarSec: closedBarSec,
     nextCandleCloseSec: nextCloseSec,
+    strategyName: stratLabel,
   };
 }
 
@@ -1016,12 +1067,17 @@ async function getSymbolCandles(
   if (expectedDataSource === 'MT5_LOCAL_BRIDGE') {
     const tfSec = timeframeToSeconds(tf);
     const nowSec = Math.floor(Date.now() / 1000);
+    const nowMs = Date.now();
     const utcBucket = getTimeframeBucket(tf, nowSec);
+    const expectedLatestClosedTime = (utcBucket - 1) * tfSec;
     const cacheKey = `${expectedDataSource}:${symbol}:${tf}:${count}`;
     const cached = candleSeriesCache.get(cacheKey);
 
     if (!forceRefresh && cached && cached.candles.length > 0) {
-      if (cached.utcBucket === utcBucket) {
+      const bucketCurrentAndComplete =
+        cached.utcBucket === utcBucket && cached.latestClosedTime >= expectedLatestClosedTime;
+      const inShortRetryWindow = cached.retryAfterMs !== undefined && nowMs < cached.retryAfterMs;
+      if (bucketCurrentAndComplete || inShortRetryWindow) {
         return cached.candles;
       }
     }
@@ -1048,17 +1104,13 @@ async function getSymbolCandles(
 
     const closedBars = res.candles.filter((c) => c.isClosed);
     const latestClosedTime = closedBars[closedBars.length - 1]?.time ?? 0;
-    const elapsedInBucketSec = nowSec - utcBucket * tfSec;
-    const waitingBrokerCloseFinalization =
-      cached &&
-      cached.utcBucket < utcBucket &&
-      latestClosedTime <= cached.latestClosedTime &&
-      elapsedInBucketSec < 8;
+    const hasCompletedCurrentBoundary = latestClosedTime >= expectedLatestClosedTime;
 
     candleSeriesCache.set(cacheKey, {
-      utcBucket: waitingBrokerCloseFinalization ? cached.utcBucket : utcBucket,
+      utcBucket: hasCompletedCurrentBoundary ? utcBucket : (cached?.utcBucket ?? utcBucket - 1),
       latestClosedTime,
-      fetchedAtMs: Date.now(),
+      fetchedAtMs: nowMs,
+      retryAfterMs: hasCompletedCurrentBoundary ? undefined : nowMs + 15000,
       candles: res.candles,
     });
     return res.candles;
@@ -1296,6 +1348,7 @@ async function executeTradeWithGuardrails(params: {
     });
     const diagnostic = buildDiagnosticForSetup({
       evaluation: signalEval,
+      strategyName: strategySignature,
       conditionsFailed,
       duplicateStatus,
       autoTradeArmed: state.autoTradeArmed,
@@ -1354,6 +1407,7 @@ async function executeTradeWithGuardrails(params: {
     );
     const diagnostic = buildDiagnosticForSetup({
       evaluation: signalEval,
+      strategyName: strategySignature,
       conditionsFailed,
       duplicateStatus: riskEval.duplicateStatus,
       riskEval,
@@ -1599,9 +1653,11 @@ async function executeTradeWithGuardrails(params: {
     exactReason: `${summary} · ${postDuplicateStatus.reason}`,
     diagnostic: {
       category: 'EXECUTED',
-      label: 'Executed',
-      detail: summary,
+      label: `${signalEval.signal}: Executed`,
+      detail: `${summary} · Strategy ${strategySignature} · ${signalEval.timeframe} closed ${formatUtcTimestamp(signalEval.snapshot.closedBarTime)}`,
+      lastClosedBarSec: signalEval.snapshot.closedBarTime,
       nextCandleCloseSec: getNextCandleCloseTime(signalEval.timeframe),
+      strategyName: strategySignature,
     },
     conditionsPassed,
     conditionsFailed,
@@ -1998,20 +2054,31 @@ async function startServer() {
           );
           cycleLogs.push(outcome.audit);
         } else {
+          const quoteAnchorMs = spec.bridgeFetchedAtMs ?? spec.tickTimestampMs;
+          const quoteAgeMs = Math.max(0, Date.now() - quoteAnchorMs);
+          const staleWindowMs = Math.max(state.risk.maxTickAgeMs, 20000);
+          const quoteStaleReason =
+            universe.dataSource === 'MT5_LOCAL_BRIDGE' && quoteAgeMs > staleWindowMs
+              ? `Quote age ${(quoteAgeMs / 1000).toFixed(1)}s exceeds freshness threshold.`
+              : null;
           diagnostic = buildDiagnosticForSetup({
             evaluation,
+            strategyName: strategySignature,
             conditionsFailed,
             duplicateStatus,
             priorEvaluatedClosedBarTime: priorEvaluatedBar,
             riskEval,
             autoTradeArmed: state.autoTradeArmed,
             emergencyStopped: state.emergencyStopped,
+            quoteStaleReason,
           });
 
           if (options.logAuditMode !== 'NONE') {
             const decision: AuditTrailEntry['decision'] =
               evaluation.signal === 'NONE'
-                ? 'WAIT'
+                ? diagnostic.category === 'MARKET_DATA_UNAVAILABLE'
+                  ? 'MT5_DATA_ERROR'
+                  : 'WAIT'
                 : riskEval?.approved
                   ? 'SIGNAL_READY'
                   : 'REJECTED_RISK';
@@ -2054,7 +2121,9 @@ async function startServer() {
           }
         }
 
-        evaluatedClosedBarByKey.set(evalKey, evaluation.snapshot.closedBarTime);
+        if (options.executeAutoTrades && evaluation.snapshot.closedBarTime > 0) {
+          evaluatedClosedBarByKey.set(evalKey, evaluation.snapshot.closedBarTime);
+        }
 
         markets.push({
           spec,
@@ -2679,9 +2748,10 @@ async function startServer() {
       const account = await getActiveAccount();
       const symRes = await fetchFromBridge<{
         symbols: ExnessSymbolSpec[];
+        xauusdSymbols?: string[];
         totalBrokerSymbols?: number;
         marketWatchVisibleCount?: number;
-      }>('/symbols?limit=40', undefined, 25000, { retries: 1 });
+      }>('/symbols?limit=60', undefined, 25000, { retries: 1 });
 
       const targetSpec =
         (requestedSymbol

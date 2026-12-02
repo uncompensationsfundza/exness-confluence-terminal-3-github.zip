@@ -167,6 +167,24 @@ export interface IndicatorSnapshot {
   engulfing: EngulfingDetection;
 }
 
+export interface CandleDataQuality {
+  hasValidClosedBar: boolean;
+  warmupComplete: boolean;
+  closedBarsAvailable: number;
+  requiredClosedBars: number;
+  insufficientDataReason: string | null;
+}
+
+export interface DirectionalBiasSummary {
+  direction: TradeDirection;
+  score: number;
+  buyScore: number;
+  sellScore: number;
+  totalRules: number;
+  entryEligible: boolean;
+  basis: string;
+}
+
 export interface SignalEvaluation {
   symbol: string;
   timeframe: Timeframe;
@@ -183,6 +201,8 @@ export interface SignalEvaluation {
   invalidationSummary: string;
   exitPlanSummary: string;
   snapshot: IndicatorSnapshot;
+  dataQuality?: CandleDataQuality;
+  directionalBias?: DirectionalBiasSummary;
 }
 
 export type NonExecutionCategory =
@@ -199,7 +219,9 @@ export interface NonExecutionDiagnostic {
   category: NonExecutionCategory;
   label: string;
   detail: string;
+  lastClosedBarSec?: number | null;
   nextCandleCloseSec?: number | null;
+  strategyName?: string;
 }
 
 export interface DuplicateSignalStatus {
