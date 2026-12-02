@@ -66,9 +66,24 @@ def load_or_create_bridge_token(rotate: bool = False) -> str:
     return generated
 
 
+def resolve_default_bridge_port() -> int:
+    raw = os.environ.get("MT5_BRIDGE_PORT", "").strip()
+    if not raw:
+        return 8765
+    try:
+        parsed = int(raw)
+        if 1 <= parsed <= 65535:
+            return parsed
+    except ValueError:
+        pass
+    return 8765
+
+
 BRIDGE_TOKEN = load_or_create_bridge_token()
 BRIDGE_HOST = "127.0.0.1"
-BRIDGE_PORT = int(os.environ.get("MT5_BRIDGE_PORT", "8765"))
+BRIDGE_PORT = resolve_default_bridge_port()
+ACTIVE_BRIDGE_HOST = BRIDGE_HOST
+ACTIVE_BRIDGE_PORT = BRIDGE_PORT
 ARMED_BRIDGE_MODE: Literal["DEMO", "REAL"] = "DEMO"
 
 # In-memory idempotency guard against duplicate order requests
@@ -142,7 +157,24 @@ def map_trade_mode(mode_int: int) -> Literal["DEMO", "REAL"]:
     return "DEMO"
 
 
-app = FastAPI(title="Exness MT5 Local Execution Bridge", version="1.0.0")
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def bridge_lifespan(_app: FastAPI):
+    if sys.stdout is not None:
+        print(
+            f"[INFO] Exness MT5 HTTP bridge listening on http://{ACTIVE_BRIDGE_HOST}:{ACTIVE_BRIDGE_PORT} (pid={os.getpid()})",
+            flush=True,
+        )
+    yield
+
+
+app = FastAPI(
+    title="Exness MT5 Local Execution Bridge",
+    version="1.0.0",
+    lifespan=bridge_lifespan,
+)
 
 
 class OrderSendRequest(BaseModel):
@@ -178,76 +210,101 @@ class SwitchAccountRequest(BaseModel):
     server: Optional[str] = None
 
 
+def build_offline_health_payload(
+    *,
+    terminal_path: str = "",
+    terminal_build: int = 0,
+    mt5_trade_allowed: bool = False,
+    algo_trading_enabled: bool = False,
+    account_login: Optional[int] = None,
+    account_server: Optional[str] = None,
+    account_trade_mode: Literal["DEMO", "REAL"] = ARMED_BRIDGE_MODE,
+    mt5_init_in_progress: bool = False,
+) -> dict:
+    return {
+        "status": "BRIDGE_READY_MT5_OFFLINE",
+        "bridgeReady": True,
+        "terminalConnected": False,
+        "mt5InitInProgress": mt5_init_in_progress,
+        "bridgeHost": ACTIVE_BRIDGE_HOST,
+        "bridgePort": ACTIVE_BRIDGE_PORT,
+        "terminalPath": terminal_path,
+        "terminalBuild": terminal_build,
+        "mt5TradeAllowed": mt5_trade_allowed,
+        "algoTradingEnabledInMt5": algo_trading_enabled,
+        "accountLogin": account_login,
+        "accountServer": account_server,
+        "accountTradeMode": account_trade_mode,
+        "armedBridgeMode": ARMED_BRIDGE_MODE,
+        "numpyVersion": getattr(np, "__version__", "unknown"),
+        "mt5PackageVersion": getattr(mt5, "__version__", "unknown"),
+        "serverTimeMs": int(time.time() * 1000),
+    }
+
+
 @app.get("/health", dependencies=[Depends(verify_local_auth)])
 def health(allow_offline: bool = Query(default=False)):
-    with MT5_IPC_LOCK:
+    if allow_offline:
+        # Startup / liveness probes must respond immediately without blocking on Windows MT5 IPC startup.
+        acquired = MT5_IPC_LOCK.acquire(blocking=False)
+        if not acquired:
+            return build_offline_health_payload(mt5_init_in_progress=True)
         try:
-            ensure_mt5_initialized()
-        except HTTPException:
-            if not allow_offline:
-                raise
+            term = mt5.terminal_info()
+            acc = mt5.account_info() if term is not None else None
+            if term is None or acc is None:
+                return build_offline_health_payload(
+                    terminal_path=term.path if term else "",
+                    terminal_build=term.build if term else 0,
+                )
+            if not bool(term.connected):
+                return build_offline_health_payload(
+                    terminal_path=term.path,
+                    terminal_build=term.build,
+                    mt5_trade_allowed=bool(acc.trade_allowed),
+                    algo_trading_enabled=bool(term.trade_allowed),
+                    account_login=int(acc.login),
+                    account_server=str(acc.server),
+                    account_trade_mode=map_trade_mode(acc.trade_mode),
+                )
             return {
-                "status": "BRIDGE_READY_MT5_OFFLINE",
+                "status": "CONNECTED",
                 "bridgeReady": True,
-                "terminalConnected": False,
-                "terminalPath": "",
-                "terminalBuild": 0,
-                "mt5TradeAllowed": False,
-                "algoTradingEnabledInMt5": False,
-                "accountLogin": None,
-                "accountServer": None,
-                "accountTradeMode": ARMED_BRIDGE_MODE,
+                "terminalConnected": True,
+                "bridgeHost": ACTIVE_BRIDGE_HOST,
+                "bridgePort": ACTIVE_BRIDGE_PORT,
+                "terminalPath": term.path,
+                "terminalBuild": term.build,
+                "mt5TradeAllowed": bool(acc.trade_allowed),
+                "algoTradingEnabledInMt5": bool(term.trade_allowed),
+                "accountLogin": int(acc.login),
+                "accountServer": str(acc.server),
+                "accountTradeMode": map_trade_mode(acc.trade_mode),
                 "armedBridgeMode": ARMED_BRIDGE_MODE,
                 "numpyVersion": getattr(np, "__version__", "unknown"),
                 "mt5PackageVersion": getattr(mt5, "__version__", "unknown"),
                 "serverTimeMs": int(time.time() * 1000),
             }
+        finally:
+            MT5_IPC_LOCK.release()
+
+    with MT5_IPC_LOCK:
+        ensure_mt5_initialized()
         term = mt5.terminal_info()
         acc = mt5.account_info()
         if term is None or acc is None:
-            if allow_offline:
-                return {
-                    "status": "BRIDGE_READY_MT5_OFFLINE",
-                    "bridgeReady": True,
-                    "terminalConnected": False,
-                    "terminalPath": term.path if term else "",
-                    "terminalBuild": term.build if term else 0,
-                    "mt5TradeAllowed": False,
-                    "algoTradingEnabledInMt5": False,
-                    "accountLogin": None,
-                    "accountServer": None,
-                    "accountTradeMode": ARMED_BRIDGE_MODE,
-                    "armedBridgeMode": ARMED_BRIDGE_MODE,
-                    "numpyVersion": getattr(np, "__version__", "unknown"),
-                    "mt5PackageVersion": getattr(mt5, "__version__", "unknown"),
-                    "serverTimeMs": int(time.time() * 1000),
-                }
             raise HTTPException(status_code=503, detail="MT5 terminal or account unavailable (not signed in)")
         if not bool(term.connected):
-            if allow_offline:
-                return {
-                    "status": "BRIDGE_READY_MT5_OFFLINE",
-                    "bridgeReady": True,
-                    "terminalConnected": False,
-                    "terminalPath": term.path,
-                    "terminalBuild": term.build,
-                    "mt5TradeAllowed": bool(acc.trade_allowed),
-                    "algoTradingEnabledInMt5": bool(term.trade_allowed),
-                    "accountLogin": int(acc.login),
-                    "accountServer": str(acc.server),
-                    "accountTradeMode": map_trade_mode(acc.trade_mode),
-                    "armedBridgeMode": ARMED_BRIDGE_MODE,
-                    "numpyVersion": getattr(np, "__version__", "unknown"),
-                    "mt5PackageVersion": getattr(mt5, "__version__", "unknown"),
-                    "serverTimeMs": int(time.time() * 1000),
-                }
             raise HTTPException(
                 status_code=503,
                 detail=f"MT5 terminal at {term.path} is disconnected from broker server {acc.server} (account #{acc.login}).",
             )
         return {
             "status": "CONNECTED",
+            "bridgeReady": True,
             "terminalConnected": True,
+            "bridgeHost": ACTIVE_BRIDGE_HOST,
+            "bridgePort": ACTIVE_BRIDGE_PORT,
             "terminalPath": term.path,
             "terminalBuild": term.build,
             "mt5TradeAllowed": bool(acc.trade_allowed),
@@ -256,6 +313,8 @@ def health(allow_offline: bool = Query(default=False)):
             "accountServer": str(acc.server),
             "accountTradeMode": map_trade_mode(acc.trade_mode),
             "armedBridgeMode": ARMED_BRIDGE_MODE,
+            "numpyVersion": getattr(np, "__version__", "unknown"),
+            "mt5PackageVersion": getattr(mt5, "__version__", "unknown"),
             "serverTimeMs": int(time.time() * 1000),
         }
 
@@ -756,17 +815,9 @@ def emergency_flatten():
         return {"cancelledOrders": cancelled_orders, "closedPositions": closed_positions}
 
 
-def print_startup_banner(port: int, token: str, show_token: bool = False) -> None:
+def print_startup_banner(host: str, port: int, token: str, show_token: bool = False) -> None:
     if sys.stdout is None:
         return
-    acc_summary = "MT5 terminal not connected yet (start Exness MT5)"
-    try:
-        if mt5.initialize():
-            acc = mt5.account_info()
-            if acc is not None:
-                acc_summary = f"#{acc.login} ({acc.server}) | {map_trade_mode(acc.trade_mode)}"
-    except Exception:
-        pass
 
     masked = f"{token[:6]}...{token[-4:]}" if len(token) >= 12 else "<redacted>"
     can_display_raw = bool(show_token and sys.stdout.isatty())
@@ -776,38 +827,38 @@ def print_startup_banner(port: int, token: str, show_token: bool = False) -> Non
     print(" Exness Confluence Terminal - Independent Local MT5 Bridge")
     print("=" * 72)
     print(f" Process PID        : {os.getpid()}")
-    print(f" Local Bridge URL   : http://{BRIDGE_HOST}:{port}")
+    print(f" Local Bridge URL   : http://{host}:{port}")
     print(f" Token File         : {get_token_file_path()}")
     print(f" MT5_BRIDGE_TOKEN   : {token_display}")
-    print(f" MT5 Account Status : {acc_summary}")
+    print(" MT5 IPC Init Mode  : Lazy attach after HTTP bind (prevents startup IPC stalls)")
     print("-" * 72)
     print(" For Google AI Studio Cloud Preview:")
-    print(f"   1. Run: cloudflared tunnel --url http://{BRIDGE_HOST}:{port}")
+    print(f"   1. Run: cloudflared tunnel --url http://{host}:{port}")
     print("   2. Set MT5_BRIDGE_URL   = https://<your-tunnel>.trycloudflare.com")
     print("   3. Read local token from: %LOCALAPPDATA%\\ExnessConfluenceTerminal\\bridge_token.key")
     print("=" * 72, flush=True)
 
 
-def check_existing_bridge(port: int, token: str) -> int:
+def check_existing_bridge(host: str, port: int, token: str) -> int:
     """Returns 0 if an authentic healthy bridge is already listening, 1 if port is free/unreachable, 2 if port conflict/auth mismatch."""
     import urllib.error
     import urllib.request
 
-    url = f"http://{BRIDGE_HOST}:{port}/health?allow_offline=1"
+    url = f"http://{host}:{port}/health?allow_offline=1"
     req = urllib.request.Request(url, headers={"X-Bridge-Token": token}, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=2.0) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 print(
-                    f"[INFO] Existing authenticated MT5 bridge detected on http://{BRIDGE_HOST}:{port} "
+                    f"[INFO] Existing authenticated MT5 bridge detected on http://{host}:{port} "
                     f"(status={data.get('status')}). Reusing existing bridge."
                 )
                 return 0
             return 2
     except urllib.error.HTTPError as err:
         print(
-            f"[WARN] Port {BRIDGE_HOST}:{port} responded with HTTP {err.code} during pre-flight check (not reusing).",
+            f"[WARN] Port {host}:{port} responded with HTTP {err.code} during pre-flight check (not reusing).",
             file=sys.stderr,
         )
         return 2
@@ -872,13 +923,35 @@ def run_packaged_self_test(out_path: Optional[str] = None) -> int:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Exness MT5 Local Execution Bridge")
-    parser.add_argument("--port", type=int, default=BRIDGE_PORT)
+    parser.add_argument("--host", type=str, default=BRIDGE_HOST, help="Loopback bind host (127.0.0.1 only)")
+    parser.add_argument("--port", type=int, default=BRIDGE_PORT, help="Local bridge HTTP port (default: 8765)")
     parser.add_argument("--rotate-token", action="store_true", help="Generate a fresh 256-bit bridge token")
     parser.add_argument("--show-token", action="store_true", help="Display raw bridge token on interactive TTY only")
     parser.add_argument("--self-test", action="store_true", help="Verify frozen NumPy, MetaTrader5, and FastAPI imports and exit")
     parser.add_argument("--self-test-out", type=str, default=None, help="Optional JSON output path for --self-test")
     parser.add_argument("--check-existing", action="store_true", help="Exit 0 if a healthy authenticated bridge is already listening on this port")
     args = parser.parse_args()
+
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        if sys.stderr is not None:
+            print(
+                f"[ERROR] Refusing non-loopback host '{args.host}'. Local MT5 bridge may only bind to 127.0.0.1.",
+                file=sys.stderr,
+                flush=True,
+            )
+        sys.exit(2)
+
+    if not (1 <= int(args.port) <= 65535):
+        if sys.stderr is not None:
+            print(
+                f"[ERROR] Invalid bridge port {args.port}. Must be between 1 and 65535.",
+                file=sys.stderr,
+                flush=True,
+            )
+        sys.exit(2)
+
+    ACTIVE_BRIDGE_HOST = "127.0.0.1" if args.host == "localhost" else args.host
+    ACTIVE_BRIDGE_PORT = int(args.port)
 
     if args.self_test:
         sys.exit(run_packaged_self_test(args.self_test_out))
@@ -887,13 +960,15 @@ if __name__ == "__main__":
         BRIDGE_TOKEN = load_or_create_bridge_token(rotate=True)
 
     if args.check_existing:
-        sys.exit(check_existing_bridge(args.port, BRIDGE_TOKEN))
+        sys.exit(check_existing_bridge(ACTIVE_BRIDGE_HOST, ACTIVE_BRIDGE_PORT, BRIDGE_TOKEN))
 
-    print_startup_banner(args.port, BRIDGE_TOKEN, show_token=args.show_token)
+    print_startup_banner(ACTIVE_BRIDGE_HOST, ACTIVE_BRIDGE_PORT, BRIDGE_TOKEN, show_token=args.show_token)
     uvicorn_kwargs = {
-        "host": BRIDGE_HOST,
-        "port": args.port,
+        "host": ACTIVE_BRIDGE_HOST,
+        "port": ACTIVE_BRIDGE_PORT,
         "log_level": "warning",
+        "loop": "asyncio",
+        "http": "h11",
     }
     if getattr(sys, "frozen", False) or sys.stderr is None or sys.stdout is None:
         uvicorn_kwargs["log_config"] = None
@@ -901,8 +976,16 @@ if __name__ == "__main__":
         uvicorn.run(app, **uvicorn_kwargs)
     except OSError as bind_err:
         err_msg = (
-            f"[ERROR] Failed to bind Exness MT5 Bridge (pid={os.getpid()}) on {BRIDGE_HOST}:{args.port}: "
-            f"{bind_err}. Another process is already using port {args.port}."
+            f"[ERROR] Failed to bind Exness MT5 Bridge (pid={os.getpid()}) on {ACTIVE_BRIDGE_HOST}:{ACTIVE_BRIDGE_PORT}: "
+            f"{bind_err}. Another process is already using port {ACTIVE_BRIDGE_PORT}."
+        )
+        if sys.stderr is not None:
+            print(err_msg, file=sys.stderr, flush=True)
+        sys.exit(1)
+    except Exception as exc:
+        err_msg = (
+            f"[ERROR] Unexpected startup failure in Exness MT5 Bridge (pid={os.getpid()}) on "
+            f"{ACTIVE_BRIDGE_HOST}:{ACTIVE_BRIDGE_PORT}: {exc}"
         )
         if sys.stderr is not None:
             print(err_msg, file=sys.stderr, flush=True)

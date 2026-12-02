@@ -12,7 +12,11 @@ let mainWindow = null;
 let startupPromise = null;
 
 const SERVER_PORT = 3000;
-const BRIDGE_PORT = 8765;
+const DESKTOP_BRIDGE_HOST = '127.0.0.1';
+const DESKTOP_BRIDGE_PORT = 8765;
+const DESKTOP_BRIDGE_URL = `http://${DESKTOP_BRIDGE_HOST}:${DESKTOP_BRIDGE_PORT}`;
+const BRIDGE_PORT = DESKTOP_BRIDGE_PORT;
+const BRIDGE_STARTUP_TIMEOUT_MS = 45000;
 
 function getAppDataDir() {
   const base = process.env.LOCALAPPDATA || app.getPath('userData');
@@ -149,11 +153,11 @@ function terminateOwnedPidSync(pid, label) {
   }
 }
 
-function probeBridgeHealth(port, bridgeToken, timeoutMs = 1800) {
+function probeBridgeHealth(port, bridgeToken, timeoutMs = 2500) {
   return new Promise((resolve) => {
     const req = http.request(
       {
-        host: '127.0.0.1',
+        host: DESKTOP_BRIDGE_HOST,
         port,
         path: '/health?allow_offline=1',
         method: 'GET',
@@ -322,29 +326,66 @@ async function ensureSingleMt5Bridge(bridgeToken) {
     }
   }
 
-  // 3. Spawn exactly one standalone mt5_bridge process
+  // 3. Spawn exactly one standalone mt5_bridge process bound strictly to 127.0.0.1:8765
   const isPackaged = app.isPackaged;
   const resourcesDir = isPackaged ? process.resourcesPath : path.resolve(__dirname, '..');
   const bridgeExe = isPackaged ? path.join(resourcesDir, 'bridge', 'mt5_bridge.exe') : 'python';
-  const bridgeArgs = isPackaged ? [] : [path.join(resourcesDir, 'bridge', 'mt5_bridge.py')];
+  const bridgeArgs = isPackaged
+    ? ['--host', DESKTOP_BRIDGE_HOST, '--port', String(DESKTOP_BRIDGE_PORT)]
+    : [
+        path.join(resourcesDir, 'bridge', 'mt5_bridge.py'),
+        '--host',
+        DESKTOP_BRIDGE_HOST,
+        '--port',
+        String(DESKTOP_BRIDGE_PORT),
+      ];
 
   if (isPackaged && !fs.existsSync(bridgeExe)) {
     const msg = `Bundled MT5 bridge binary not found at: ${bridgeExe}`;
     appendBridgeLog(`Startup FAILED: ${msg}`);
     throw new Error(msg);
   }
+  if (!isPackaged && !fs.existsSync(bridgeArgs[0])) {
+    const msg = `MT5 bridge script not found at: ${bridgeArgs[0]}`;
+    appendBridgeLog(`Startup FAILED: ${msg}`);
+    throw new Error(msg);
+  }
+
+  const overriddenEnvVars = [];
+  if (
+    process.env.MT5_BRIDGE_PORT &&
+    process.env.MT5_BRIDGE_PORT.trim() !== String(DESKTOP_BRIDGE_PORT)
+  ) {
+    overriddenEnvVars.push(`MT5_BRIDGE_PORT=${process.env.MT5_BRIDGE_PORT.trim()}`);
+  }
+  if (
+    process.env.MT5_BRIDGE_URL &&
+    process.env.MT5_BRIDGE_URL.trim() !== DESKTOP_BRIDGE_URL
+  ) {
+    overriddenEnvVars.push(`MT5_BRIDGE_URL=${process.env.MT5_BRIDGE_URL.trim()}`);
+  }
+  if (overriddenEnvVars.length > 0) {
+    appendBridgeLog(
+      `Notice: overriding inherited environment setting(s) (${overriddenEnvVars.join(', ')}) with authoritative Windows desktop bridge ${DESKTOP_BRIDGE_URL}.`
+    );
+  }
+
+  const bridgeEnv = {
+    ...process.env,
+    ELECTRON_DESKTOP_MODE: '1',
+    MT5_BRIDGE_HOST: DESKTOP_BRIDGE_HOST,
+    MT5_BRIDGE_PORT: String(DESKTOP_BRIDGE_PORT),
+    MT5_BRIDGE_URL: DESKTOP_BRIDGE_URL,
+    MT5_BRIDGE_TOKEN: bridgeToken,
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUTF8: '1',
+  };
 
   const bridgeLogFd = fs.openSync(bridgeLogPath, 'a');
   let child;
   try {
     child = spawn(bridgeExe, bridgeArgs, {
-      env: {
-        ...process.env,
-        MT5_BRIDGE_TOKEN: bridgeToken,
-        MT5_BRIDGE_PORT: String(BRIDGE_PORT),
-        PYTHONIOENCODING: 'utf-8',
-        PYTHONUTF8: '1',
-      },
+      env: bridgeEnv,
       windowsHide: true,
       stdio: ['ignore', bridgeLogFd, bridgeLogFd],
     });
@@ -358,15 +399,21 @@ async function ensureSingleMt5Bridge(bridgeToken) {
   if (spawnedPid > 0) {
     writeTrackedBridgePid(spawnedPid, bridgeExe);
   }
-  appendBridgeLog(`Launching MT5 bridge PID=${spawnedPid} exe="${bridgeExe}" on 127.0.0.1:${BRIDGE_PORT}`);
+  appendBridgeLog(
+    `Launching MT5 bridge PID=${spawnedPid} mode=${isPackaged ? 'packaged' : 'dev'} exe="${bridgeExe}" args=${JSON.stringify(bridgeArgs)} url=${DESKTOP_BRIDGE_URL}`
+  );
 
   let earlyExitInfo = null;
+  let observedExitCode = null;
+  let observedSignal = null;
   child.on('error', (err) => {
     earlyExitInfo = `spawn error: ${err.message}`;
     appendBridgeLog(`MT5 bridge PID=${spawnedPid} spawn error: ${err.message}`);
     clearTrackedBridgePid(spawnedPid);
   });
   child.on('exit', (code, signal) => {
+    observedExitCode = code;
+    observedSignal = signal;
     earlyExitInfo = `exited prematurely with code=${code}, signal=${signal}`;
     appendBridgeLog(`MT5 bridge PID=${spawnedPid} exited (code=${code}, signal=${signal})`);
     clearTrackedBridgePid(spawnedPid);
@@ -376,29 +423,62 @@ async function ensureSingleMt5Bridge(bridgeToken) {
     }
   });
 
-  // Wait up to 15 seconds for the spawned bridge to bind and answer /health?allow_offline=1
-  const deadline = Date.now() + 15000;
+  // Wait up to 45 seconds for cold Windows startup + /health?allow_offline=1 readiness
+  const healthUrl = `${DESKTOP_BRIDGE_URL}/health?allow_offline=1`;
+  const deadline = Date.now() + BRIDGE_STARTUP_TIMEOUT_MS;
+  let lastProbeDetail = 'no probe completed';
+  let consecutiveAuthMismatch = 0;
+
   while (Date.now() < deadline) {
     if (earlyExitInfo) {
-      const tail = readLogTail(bridgeLogPath, 10);
+      const tail = readLogTail(bridgeLogPath, 20);
       const detail = tail ? `\nRecent bridge.log output:\n${tail}` : '';
-      const msg = `MT5 bridge PID=${spawnedPid} failed on startup (${earlyExitInfo}).${detail}`;
+      const msg =
+        `MT5 bridge PID=${spawnedPid} failed on startup (${earlyExitInfo}) ` +
+        `checking ${healthUrl} [exitCode=${observedExitCode ?? 'null'}, signal=${observedSignal ?? 'null'}].${detail}`;
       appendBridgeLog(`Startup FAILED for PID=${spawnedPid}: ${earlyExitInfo}`);
       throw new Error(msg);
     }
-    const probe = await probeBridgeHealth(BRIDGE_PORT, bridgeToken, 1200);
+    const probe = await probeBridgeHealth(DESKTOP_BRIDGE_PORT, bridgeToken, 2500);
+    lastProbeDetail = probe.detail || probe.state;
     if (probe.state === 'HEALTHY_AUTHENTICATED') {
       appendBridgeLog(
-        `Startup SUCCESS: MT5 bridge PID=${spawnedPid} listening and authenticated on 127.0.0.1:${BRIDGE_PORT} (status=${probe.status}).`
+        `Startup SUCCESS: MT5 bridge PID=${spawnedPid} listening and authenticated on ${DESKTOP_BRIDGE_URL} (status=${probe.status}).`
       );
       return;
+    }
+    if (probe.state === 'AUTH_MISMATCH') {
+      consecutiveAuthMismatch += 1;
+      if (consecutiveAuthMismatch >= 3) {
+        const tail = readLogTail(bridgeLogPath, 20);
+        const detail = tail ? `\nRecent bridge.log output:\n${tail}` : '';
+        const msg =
+          `MT5 bridge authentication mismatch on ${healthUrl} (${probe.detail}). ` +
+          `An external process may already occupy port ${DESKTOP_BRIDGE_PORT} with a different bridge token.${detail}`;
+        appendBridgeLog(`Startup AUTH_MISMATCH for PID=${spawnedPid}: ${probe.detail}`);
+        throw new Error(msg);
+      }
+    } else {
+      consecutiveAuthMismatch = 0;
     }
     await new Promise((r) => setTimeout(r, 300));
   }
 
-  const tail = readLogTail(bridgeLogPath, 10);
-  const timeoutMsg = `MT5 bridge PID=${spawnedPid} did not become healthy on 127.0.0.1:${BRIDGE_PORT} within 15s.${tail ? `\n${tail}` : ''}`;
-  appendBridgeLog(`Startup TIMEOUT for PID=${spawnedPid}`);
+  // Clean up unresponsive child before inspecting bridge.log so it does not hold port 8765 orphaned
+  if (bridgeManagedByThisApp && bridgeProcess === child && spawnedPid > 0) {
+    terminateOwnedPidSync(spawnedPid, 'timed-out MT5 bridge');
+    clearTrackedBridgePid(spawnedPid);
+    bridgeProcess = null;
+    bridgeManagedByThisApp = false;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  const tail = readLogTail(bridgeLogPath, 20);
+  const statusSummary = `exitCode=${observedExitCode ?? 'still-running-until-timeout'}, signal=${observedSignal ?? 'none'}, lastProbe="${lastProbeDetail}"`;
+  const timeoutMsg =
+    `MT5 bridge PID=${spawnedPid} did not become healthy on ${healthUrl} within ${BRIDGE_STARTUP_TIMEOUT_MS / 1000}s (${statusSummary}).` +
+    (tail ? `\nRecent bridge.log output:\n${tail}` : '');
+  appendBridgeLog(`Startup TIMEOUT for PID=${spawnedPid} on ${healthUrl} (${statusSummary})`);
   throw new Error(timeoutMsg);
 }
 
@@ -413,7 +493,7 @@ async function startBundledServices(bridgeToken) {
     const logsDir = path.join(getAppDataDir(), 'logs');
     fs.mkdirSync(logsDir, { recursive: true });
 
-    // 1. Start (or reuse) exactly one local MT5 bridge
+    // 1. Start (or reuse) exactly one local MT5 bridge on 127.0.0.1:8765
     await ensureSingleMt5Bridge(bridgeToken);
 
     // 2. Spawn bundled Node.js + standalone Express server.cjs (zero Node install required)
@@ -442,8 +522,11 @@ async function startBundledServices(bridgeToken) {
         env: {
           ...process.env,
           NODE_ENV: isPackaged ? 'production' : 'development',
+          ELECTRON_DESKTOP_MODE: '1',
           PORT: String(SERVER_PORT),
-          MT5_BRIDGE_URL: `http://127.0.0.1:${BRIDGE_PORT}`,
+          MT5_BRIDGE_HOST: DESKTOP_BRIDGE_HOST,
+          MT5_BRIDGE_PORT: String(DESKTOP_BRIDGE_PORT),
+          MT5_BRIDGE_URL: DESKTOP_BRIDGE_URL,
           MT5_BRIDGE_TOKEN: bridgeToken,
         },
         windowsHide: true,
@@ -456,7 +539,7 @@ async function startBundledServices(bridgeToken) {
     const serverPid = serverProcess.pid || 0;
     fs.appendFileSync(
       serverLogPath,
-      `[${new Date().toISOString()}] Spawned backend server PID=${serverPid} entry="${serverEntry}"\n`
+      `[${new Date().toISOString()}] Spawned backend server PID=${serverPid} entry="${serverEntry}" bridgeUrl=${DESKTOP_BRIDGE_URL}\n`
     );
 
     serverProcess.on('error', (err) => {

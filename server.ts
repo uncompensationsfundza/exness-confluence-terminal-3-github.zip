@@ -90,13 +90,48 @@ function validateBridgeUrl(rawUrl: string): string {
   return parsed.origin;
 }
 
-let bridgeUrl = (() => {
-  try {
-    return validateBridgeUrl(process.env.MT5_BRIDGE_URL || 'http://127.0.0.1:8765');
-  } catch {
-    return 'http://127.0.0.1:8765';
+const DEFAULT_LOCAL_BRIDGE_HOST = '127.0.0.1';
+const DEFAULT_LOCAL_BRIDGE_PORT = 8765;
+const DEFAULT_LOCAL_BRIDGE_URL = `http://${DEFAULT_LOCAL_BRIDGE_HOST}:${DEFAULT_LOCAL_BRIDGE_PORT}`;
+
+function resolveInitialBridgeUrl(): string {
+  const isElectronDesktop = process.env.ELECTRON_DESKTOP_MODE === '1';
+  if (isElectronDesktop) {
+    // Windows Electron desktop shell manages the local MT5 bridge strictly on 127.0.0.1:8765.
+    // Keep desktop isolated from cloud-preview tunnel URLs or stale external port env vars.
+    const rawDesktopUrl = (process.env.MT5_BRIDGE_URL || DEFAULT_LOCAL_BRIDGE_URL).trim();
+    try {
+      const validated = validateBridgeUrl(rawDesktopUrl);
+      if (isLoopbackUrl(validated)) {
+        return validated;
+      }
+    } catch {
+      // Fallback safely to authoritative desktop loopback URL
+    }
+    return DEFAULT_LOCAL_BRIDGE_URL;
   }
-})();
+
+  const rawEnvUrl = (process.env.MT5_BRIDGE_URL || '').trim();
+  if (rawEnvUrl) {
+    try {
+      return validateBridgeUrl(rawEnvUrl);
+    } catch {
+      return DEFAULT_LOCAL_BRIDGE_URL;
+    }
+  }
+
+  const rawEnvPort = (process.env.MT5_BRIDGE_PORT || '').trim();
+  if (rawEnvPort) {
+    const parsedPort = Number(rawEnvPort);
+    if (Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+      return `http://${DEFAULT_LOCAL_BRIDGE_HOST}:${parsedPort}`;
+    }
+  }
+
+  return DEFAULT_LOCAL_BRIDGE_URL;
+}
+
+let bridgeUrl = resolveInitialBridgeUrl();
 
 let cachedLocalBridgeToken: string | null = null;
 

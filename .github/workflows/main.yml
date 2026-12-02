@@ -122,18 +122,21 @@ jobs:
               throw "mt5_bridge.exe --self-test did not confirm frozen runtime success"
             }
 
-            # 4. Launch installed mt5_bridge.exe without preset MT5_BRIDGE_TOKEN so it generates local bridge_token.key
+            # 4. Launch installed mt5_bridge.exe with default authoritative 127.0.0.1:8765 and no preset MT5_BRIDGE_TOKEN
+            #    so it auto-generates local bridge_token.key and binds 127.0.0.1:8765 consistently with desktop/main.cjs
             Remove-Item Env:MT5_BRIDGE_TOKEN -ErrorAction SilentlyContinue
-            $ciBridgePort = 18766
+            Remove-Item Env:MT5_BRIDGE_PORT -ErrorAction SilentlyContinue
+            Remove-Item Env:MT5_BRIDGE_URL -ErrorAction SilentlyContinue
+            $ciBridgePort = 8765
             $bridgeProc = Start-Process -FilePath $instBridge `
-              -ArgumentList "--port", "$ciBridgePort" `
+              -ArgumentList "--host", "127.0.0.1", "--port", "$ciBridgePort" `
               -RedirectStandardOutput $bridgeStdout `
               -RedirectStandardError $bridgeStderr `
               -PassThru -WindowStyle Hidden
 
             $tokenFile = Join-Path $isolatedAppData "ExnessConfluenceTerminal\bridge_token.key"
             $tokenReady = $false
-            for ($i = 0; $i -lt 30; $i++) {
+            for ($i = 0; $i -lt 45; $i++) {
               if ($bridgeProc.HasExited) { break }
               if (Test-Path $tokenFile) {
                 $candidate = (Get-Content -Raw $tokenFile -ErrorAction SilentlyContinue)
@@ -151,10 +154,10 @@ jobs:
             }
             $localToken = (Get-Content -Raw $tokenFile).Trim()
 
-            # Verify /health?allow_offline=1 with generated token and 401 without token
+            # Verify /health?allow_offline=1 with generated token and 401 without token on 127.0.0.1:8765
             $healthOk = $false
             $lastHealthErr = ""
-            for ($i = 0; $i -lt 30; $i++) {
+            for ($i = 0; $i -lt 45; $i++) {
               if ($bridgeProc.HasExited) {
                 $lastHealthErr = "Process exited early with code $($bridgeProc.ExitCode)"
                 break
@@ -163,7 +166,14 @@ jobs:
               try {
                 $r = Invoke-WebRequest -Uri "http://127.0.0.1:$ciBridgePort/health?allow_offline=1" `
                   -Headers @{ "X-Bridge-Token" = $localToken } -UseBasicParsing
-                if ($r.StatusCode -eq 200) { $healthOk = $true; break }
+                if ($r.StatusCode -eq 200) {
+                  $healthBody = $r.Content | ConvertFrom-Json
+                  if ($healthBody.bridgePort -ne 8765) {
+                    throw "Expected bridgePort=8765, got $($healthBody.bridgePort)"
+                  }
+                  $healthOk = $true
+                  break
+                }
               } catch {
                 $lastHealthErr = $_.Exception.Message
               }
@@ -171,12 +181,12 @@ jobs:
             if (-not $healthOk) {
               if (Test-Path $bridgeStdout) { Write-Host "--- bridge stdout ---"; Get-Content $bridgeStdout }
               if (Test-Path $bridgeStderr) { Write-Host "--- bridge stderr ---"; Get-Content $bridgeStderr }
-              throw "Installed mt5_bridge.exe /health?allow_offline=1 failed: $lastHealthErr"
+              throw "Installed mt5_bridge.exe /health?allow_offline=1 on 127.0.0.1:$ciBridgePort failed: $lastHealthErr"
             }
 
             # Confirm --check-existing detects healthy authenticated bridge cleanly (avoids duplicate Errno 10048 bind)
             $dupCheck = Start-Process -FilePath $instBridge `
-              -ArgumentList "--port", "$ciBridgePort", "--check-existing" `
+              -ArgumentList "--host", "127.0.0.1", "--port", "$ciBridgePort", "--check-existing" `
               -Wait -PassThru -WindowStyle Hidden
             if ($dupCheck.ExitCode -ne 0) {
               throw "Expected mt5_bridge.exe --check-existing to exit 0 for healthy running bridge, got $($dupCheck.ExitCode)"
@@ -189,9 +199,11 @@ jobs:
               }
             }
 
-            # 5. Launch installed node.exe + server.cjs pointed at the bridge (no MT5 terminal on CI runner)
+            # 5. Launch installed node.exe + server.cjs in desktop mode pointed strictly at http://127.0.0.1:8765
             $env:NODE_ENV = "production"
+            $env:ELECTRON_DESKTOP_MODE = "1"
             $env:PORT = "3000"
+            $env:MT5_BRIDGE_PORT = "$ciBridgePort"
             $env:MT5_BRIDGE_URL = "http://127.0.0.1:$ciBridgePort"
             $env:MT5_BRIDGE_TOKEN = $localToken
             $serverProc = Start-Process -FilePath $instNode `
@@ -226,6 +238,9 @@ jobs:
             if ($ws.risk.riskPerTradePct -ne 1.0) {
               throw "Expected default riskPerTradePct=1.0, got $($ws.risk.riskPerTradePct)"
             }
+            if ($ws.bridge.bridgeUrl -ne "http://127.0.0.1:8765") {
+              throw "Expected desktop bridgeUrl=http://127.0.0.1:8765, got $($ws.bridge.bridgeUrl)"
+            }
             $scan = Invoke-RestMethod -Uri "http://127.0.0.1:3000/api/market/scan" -TimeoutSec 15
             if ($scan.dataSource -ne "MT5_UNAVAILABLE") {
               throw "Expected MT5_UNAVAILABLE when MT5 terminal is absent, got $($scan.dataSource)"
@@ -242,6 +257,7 @@ jobs:
               silentInstallVerified = $true
               standaloneNoPathPythonNodeVerified = $true
               bridgeSelfTest = $selfTestJson
+              authoritativeBridgeUrl = "http://127.0.0.1:8765"
               localTokenGenerated = $true
               tokenNotExposedInLogs = $true
               defaultRiskPerTradePct = $ws.risk.riskPerTradePct

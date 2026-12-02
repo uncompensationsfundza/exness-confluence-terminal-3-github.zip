@@ -40,12 +40,14 @@ hiddenimports = [
     'uvicorn.logging',
     'uvicorn.loops',
     'uvicorn.loops.auto',
+    'uvicorn.loops.asyncio',
     'uvicorn.protocols',
     'uvicorn.protocols.http',
     'uvicorn.protocols.http.auto',
     'uvicorn.protocols.http.h11_impl',
     'uvicorn.lifespan',
     'uvicorn.lifespan.on',
+    'h11',
 ]
 
 # Explicitly collect all modules, compiled C extensions (.pyd), data files, DLLs, and package metadata

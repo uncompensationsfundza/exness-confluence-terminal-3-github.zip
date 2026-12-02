@@ -84,15 +84,36 @@ if (-not $smokeData.ok -or -not $smokeData.frozen) {
 }
 Write-Host ("Packaged frozen imports verified: numpy={0}, MetaTrader5={1}, fastapi={2}" -f $smokeData.numpyVersion, $smokeData.mt5Version, $smokeData.fastapiVersion)
 
-$smokePort = 18765
+$smokePort = 8765
+$portInUse = $false
+try {
+    $tcpCheck = [System.Net.Sockets.TcpClient]::new()
+    $iar = $tcpCheck.BeginConnect("127.0.0.1", $smokePort, $null, $null)
+    if ($iar.AsyncWaitHandle.WaitOne(250, $false) -and $tcpCheck.Connected) {
+        $portInUse = $true
+    }
+    $tcpCheck.Close()
+} catch {}
+
+if ($portInUse) {
+    if ($env:GITHUB_ACTIONS -eq "true") {
+        throw "Authoritative bridge port 127.0.0.1:8765 is unexpectedly in use on CI runner."
+    }
+    $ephemeral = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $ephemeral.Start()
+    $smokePort = $ephemeral.LocalEndpoint.Port
+    $ephemeral.Stop()
+    Write-Host "[WARN] Port 8765 is currently occupied by an active local session; smoke-testing on temporary free port $smokePort (installed app always uses 8765)."
+}
+
 $smokeToken = -join ((1..32) | ForEach-Object { "{0:x2}" -f (Get-Random -Maximum 256) })
 $env:MT5_BRIDGE_TOKEN = $smokeToken
 $bridgeProc = Start-Process -FilePath (Resolve-Path $builtBridgeExe).Path `
-    -ArgumentList "--port", "$smokePort" `
+    -ArgumentList "--host", "127.0.0.1", "--port", "$smokePort" `
     -PassThru -WindowStyle Hidden
 try {
     $bridgeReady = $false
-    for ($i = 0; $i -lt 30; $i++) {
+    for ($i = 0; $i -lt 60; $i++) {
         Start-Sleep -Milliseconds 500
         if ($bridgeProc.HasExited) {
             throw "Packaged mt5_bridge.exe exited prematurely with code $($bridgeProc.ExitCode)"
@@ -103,7 +124,7 @@ try {
                 -UseBasicParsing
             if ($resp.StatusCode -eq 200) {
                 $body = $resp.Content | ConvertFrom-Json
-                Write-Host ("Packaged mt5_bridge.exe /health?allow_offline=1 responded 200: status={0}, numpy={1}, mt5={2}" -f $body.status, $body.numpyVersion, $body.mt5PackageVersion)
+                Write-Host ("Packaged mt5_bridge.exe /health?allow_offline=1 responded 200 on 127.0.0.1:{0}: status={1}, numpy={2}, mt5={3}" -f $smokePort, $body.status, $body.numpyVersion, $body.mt5PackageVersion)
                 $bridgeReady = $true
                 break
             }
