@@ -476,3 +476,31 @@ export interface BacktestResult {
   trades: BacktestTrade[];
   disclaimer: string;
 }
+
+export type EngineLifecyclePhase =
+  | 'ENGINE_RUNNING'
+  | 'CONTINUOUS_SCANNER_ACTIVE'
+  | 'EVALUATING_MARKETS'
+  | 'TRADE_EXECUTED'
+  | 'POSITION_BEING_MANAGED'
+  | 'POSITION_CLOSED'
+  | 'RESUMING_MARKET_SCAN'
+  | 'BLOCKED'
+  | 'STOPPED';
+
+export interface EngineLifecycleStatus {
+  engineRunning: boolean;
+  continuousScannerActive: boolean;
+  phase: EngineLifecyclePhase;
+  statusLabel: string;
+  blockedReason: string | null;
+  activeOpenPositions: number;
+  scannerTickCount: number;
+  lastScanStartedAtMs: number | null;
+  lastScanCompletedAtMs: number | null;
+  lastTradeExecutedAtMs: number | null;
+  lastPositionClosedAtMs: number | null;
+  lastLifecycleMessage: string;
+  lastClosedTradeSummary: string | null;
+}
+

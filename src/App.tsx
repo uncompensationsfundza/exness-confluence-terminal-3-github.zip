@@ -7,10 +7,12 @@ import {
   Layers,
   Menu,
   Moon,
+  Play,
   Power,
   Radar,
   Shield,
   Sliders,
+  Square,
   Sun,
   Terminal,
   X,
@@ -22,6 +24,7 @@ import {
   AuditTrailEntry,
   BridgeDiagnostics,
   ClosedTrade,
+  EngineLifecycleStatus,
   OpenPosition,
   PendingOrder,
   RiskConfig,
@@ -59,6 +62,8 @@ interface WorkspacePayload {
   closedTrades: ClosedTrade[];
   auditTrail: AuditTrailEntry[];
   continuousScannerActive?: boolean;
+  engineRunning?: boolean;
+  engineStatus?: EngineLifecycleStatus;
   scannerTickCount?: number;
 }
 
@@ -234,6 +239,28 @@ export default function App() {
     const data = await res.json();
     if (!res.ok) {
       setBannerError(data.error || 'Cannot toggle Auto-Trade.');
+      return;
+    }
+    await fetchWorkspace();
+  };
+
+  const handleStartEngine = async () => {
+    setBannerError(null);
+    const res = await fetch('/api/engine/start', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      setBannerError(data.error || 'Cannot start continuous autonomous engine.');
+      return;
+    }
+    await Promise.all([fetchWorkspace(), fetchMarketScan(false, true)]);
+  };
+
+  const handleStopEngine = async () => {
+    setBannerError(null);
+    const res = await fetch('/api/engine/stop', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok) {
+      setBannerError(data.error || 'Cannot stop continuous autonomous engine.');
       return;
     }
     await fetchWorkspace();
@@ -565,13 +592,33 @@ export default function App() {
 
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs font-mono text-slate-500">
-              {workspace.continuousScannerActive ? 'Continuous Scanner Active · ' : ''}
               {bridge.status === 'CONNECTED'
                 ? 'MT5 Local Bridge Connected'
                 : dataSource === 'HISTORICAL_SANDBOX_FEED'
                   ? 'MT5 Offline · Sandbox Demo (Opt-In)'
                   : 'MT5 Offline · Live Data Unavailable'}
             </span>
+            {workspace.engineRunning ?? workspace.continuousScannerActive ? (
+              <button
+                type="button"
+                onClick={handleStopEngine}
+                disabled={workspace.emergencyStopped}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 whitespace-nowrap disabled:opacity-40"
+              >
+                <Square className="w-3 h-3" />
+                Stop Engine
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleStartEngine}
+                disabled={workspace.emergencyStopped}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded bg-blue-600 text-white hover:bg-blue-500 whitespace-nowrap disabled:opacity-40"
+              >
+                <Play className="w-3 h-3" />
+                Start Engine
+              </button>
+            )}
             <button
               type="button"
               onClick={handleToggleAutoTrade}
@@ -586,6 +633,43 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        {/* Continuous Autonomous Engine Lifecycle Bar */}
+        {workspace.engineStatus && (
+          <div className="px-4 sm:px-6 py-1.5 border-b border-slate-200 dark:border-slate-800 bg-white/70 dark:bg-[#0D121B] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span
+                className={`font-semibold whitespace-nowrap ${
+                  workspace.engineStatus.phase === 'BLOCKED'
+                    ? 'text-amber-500'
+                    : workspace.engineStatus.phase === 'STOPPED'
+                      ? 'text-slate-500'
+                      : workspace.engineStatus.phase === 'TRADE_EXECUTED' ||
+                          workspace.engineStatus.phase === 'POSITION_BEING_MANAGED'
+                        ? 'text-blue-500'
+                        : 'text-emerald-500'
+                }`}
+              >
+                {workspace.engineStatus.statusLabel}
+              </span>
+              <span className="text-slate-400" aria-hidden="true">
+                ·
+              </span>
+              <span className="text-slate-600 dark:text-slate-400 truncate">
+                {workspace.engineStatus.lastLifecycleMessage}
+              </span>
+            </div>
+            <div className="flex items-center gap-3 text-slate-500 shrink-0 tabular-nums">
+              {workspace.engineStatus.lastClosedTradeSummary && (
+                <span className="hidden md:inline text-slate-500 dark:text-slate-400 truncate max-w-[420px]">
+                  Last Close: {workspace.engineStatus.lastClosedTradeSummary}
+                </span>
+              )}
+              <span>Scans #{workspace.engineStatus.scannerTickCount}</span>
+              <span>Open {workspace.engineStatus.activeOpenPositions}</span>
+            </div>
+          </div>
+        )}
 
         {/* Warning / Error Banners */}
         {workspace.emergencyStopped && (

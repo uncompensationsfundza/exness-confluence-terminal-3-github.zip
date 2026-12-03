@@ -17,6 +17,8 @@ import {
   ClosedTrade,
   DataSourceMode,
   DuplicateSignalStatus,
+  EngineLifecyclePhase,
+  EngineLifecycleStatus,
   ExnessSymbolSpec,
   NonExecutionDiagnostic,
   OpenPosition,
@@ -487,6 +489,7 @@ async function fetchFromBridge<T>(
 interface WorkstationState {
   requestedMode: AccountMode;
   realModeConfirmed: boolean;
+  engineRunning: boolean;
   autoTradeArmed: boolean;
   emergencyStopped: boolean;
   allowOfflineSandbox: boolean;
@@ -514,6 +517,7 @@ const initialEquity = 10000;
 const state: WorkstationState = {
   requestedMode: 'DEMO',
   realModeConfirmed: false,
+  engineRunning: true,
   autoTradeArmed: false,
   emergencyStopped: false,
   allowOfflineSandbox: false,
@@ -573,6 +577,175 @@ function pushAudit(entry: AuditTrailEntry) {
 
 let inFlightHealthPromise: Promise<BridgeDiagnostics> | null = null;
 let activeMarketScanCount = 0;
+
+const SCANNER_INTERVAL_MS = Math.max(100, Number(process.env.SCANNER_INTERVAL_MS) || 2500);
+const POSITION_MANAGER_INTERVAL_MS = Math.max(
+  100,
+  Number(process.env.POSITION_MANAGER_INTERVAL_MS) || 3000
+);
+
+interface TrackedLivePosition {
+  position: OpenPosition;
+  initialStopLoss: number;
+  breakEvenApplied: boolean;
+  trailingStopActive: boolean;
+  symbolDigits: number;
+  point: number;
+  stopsLevel: number;
+  tickSize: number;
+  tickValue: number;
+  missCount: number;
+  lastSeenMs: number;
+  baselineBalance: number;
+  baselineRealizedPnlToday: number;
+}
+
+const trackedLivePositions = new Map<string, TrackedLivePosition>();
+const symbolSpecCache = new Map<string, ExnessSymbolSpec>();
+let lastLiveAccountSnapshot: { balance: number; realizedPnlToday: number; equity: number } | null =
+  null;
+
+const engineLifecycle: {
+  phase: EngineLifecyclePhase;
+  blockedReason: string | null;
+  scannerTickCount: number;
+  lastScanStartedAtMs: number | null;
+  lastScanCompletedAtMs: number | null;
+  lastTradeExecutedAtMs: number | null;
+  lastPositionClosedAtMs: number | null;
+  lastLifecycleMessage: string;
+  lastClosedTradeSummary: string | null;
+} = {
+  phase: 'ENGINE_RUNNING',
+  blockedReason: null,
+  scannerTickCount: 0,
+  lastScanStartedAtMs: null,
+  lastScanCompletedAtMs: null,
+  lastTradeExecutedAtMs: null,
+  lastPositionClosedAtMs: null,
+  lastLifecycleMessage: 'Engine initialized and ready for continuous scanning.',
+  lastClosedTradeSummary: null,
+};
+
+let triggerImmediateScanCallback: (() => void) | null = null;
+let managePositionsRunning = false;
+
+function setEngineLifecyclePhase(
+  phase: EngineLifecyclePhase,
+  message: string,
+  blockedReason: string | null = null
+) {
+  engineLifecycle.phase = phase;
+  engineLifecycle.lastLifecycleMessage = message;
+  engineLifecycle.blockedReason = blockedReason;
+}
+
+function getEffectiveExecutionBlocker(): string | null {
+  if (state.emergencyStopped) {
+    return 'Emergency Stop engaged — all execution halted';
+  }
+  if (!state.engineRunning) {
+    return 'Engine manually stopped';
+  }
+  if (state.requestedMode === 'REAL' && !state.realModeConfirmed) {
+    return 'REAL mode execution not confirmed';
+  }
+  if (
+    state.requestedMode === 'REAL' &&
+    state.bridge.status !== 'CONNECTED'
+  ) {
+    return 'REAL mode blocked: MT5 bridge disconnected';
+  }
+  if (
+    state.bridge.status !== 'CONNECTED' &&
+    !(state.allowOfflineSandbox && state.requestedMode === 'DEMO')
+  ) {
+    return state.bridge.lastError || 'MT5 bridge disconnected — live market data unavailable';
+  }
+  if (!state.autoTradeArmed) {
+    return 'Auto-Trade is DISARMED (continuous scanner active; arm Auto-Trade to execute)';
+  }
+  const activeAcct =
+    state.bridge.status === 'CONNECTED' && lastKnownLiveAccount
+      ? lastKnownLiveAccount
+      : state.sandboxAccount;
+  if (activeAcct.dailyPnlPct <= -state.risk.dailyLossLimitPct) {
+    return `Daily loss protection triggered (${activeAcct.dailyPnlPct.toFixed(2)}% <= -${state.risk.dailyLossLimitPct.toFixed(1)}%)`;
+  }
+  if (activeAcct.drawdownPct >= state.risk.maxDrawdownPct) {
+    return `Max equity drawdown protection triggered (${activeAcct.drawdownPct.toFixed(2)}% >= ${state.risk.maxDrawdownPct.toFixed(1)}%)`;
+  }
+  return engineLifecycle.blockedReason;
+}
+
+function getEngineLifecycleStatus(): EngineLifecycleStatus {
+  const activeOpenCount =
+    state.bridge.status === 'CONNECTED' ? trackedLivePositions.size : state.openPositions.length;
+
+  let phase: EngineLifecyclePhase = engineLifecycle.phase;
+  let blockedReason: string | null = null;
+  let statusLabel = 'ENGINE RUNNING';
+
+  if (state.emergencyStopped) {
+    phase = 'BLOCKED';
+    blockedReason = 'Emergency Stop engaged — all autonomous execution halted';
+    statusLabel = `BLOCKED — ${blockedReason}`;
+  } else if (!state.engineRunning) {
+    phase = 'STOPPED';
+    statusLabel = 'ENGINE STOPPED';
+  } else {
+    const blocker = getEffectiveExecutionBlocker();
+    const transientActivePhases: EngineLifecyclePhase[] = [
+      'EVALUATING_MARKETS',
+      'TRADE_EXECUTED',
+      'POSITION_BEING_MANAGED',
+      'POSITION_CLOSED',
+      'RESUMING_MARKET_SCAN',
+    ];
+    if (!transientActivePhases.includes(phase)) {
+      if (blocker) {
+        phase = 'BLOCKED';
+        blockedReason = blocker;
+      } else if (activeOpenCount > 0) {
+        phase = 'POSITION_BEING_MANAGED';
+      } else {
+        phase = 'CONTINUOUS_SCANNER_ACTIVE';
+      }
+    } else if (blocker && phase !== 'POSITION_BEING_MANAGED') {
+      phase = 'BLOCKED';
+      blockedReason = blocker;
+    }
+
+    const phaseLabels: Record<EngineLifecyclePhase, string> = {
+      ENGINE_RUNNING: 'ENGINE RUNNING',
+      CONTINUOUS_SCANNER_ACTIVE: 'CONTINUOUS SCANNER ACTIVE',
+      EVALUATING_MARKETS: 'EVALUATING MARKETS',
+      TRADE_EXECUTED: 'TRADE EXECUTED',
+      POSITION_BEING_MANAGED: 'POSITION BEING MANAGED',
+      POSITION_CLOSED: 'POSITION CLOSED',
+      RESUMING_MARKET_SCAN: 'RESUMING MARKET SCAN',
+      BLOCKED: `BLOCKED — ${blockedReason || 'Execution paused'}`,
+      STOPPED: 'ENGINE STOPPED',
+    };
+    statusLabel = phaseLabels[phase];
+  }
+
+  return {
+    engineRunning: state.engineRunning && !state.emergencyStopped,
+    continuousScannerActive: state.engineRunning && !state.emergencyStopped,
+    phase,
+    statusLabel,
+    blockedReason,
+    activeOpenPositions: activeOpenCount,
+    scannerTickCount: engineLifecycle.scannerTickCount,
+    lastScanStartedAtMs: engineLifecycle.lastScanStartedAtMs,
+    lastScanCompletedAtMs: engineLifecycle.lastScanCompletedAtMs,
+    lastTradeExecutedAtMs: engineLifecycle.lastTradeExecutedAtMs,
+    lastPositionClosedAtMs: engineLifecycle.lastPositionClosedAtMs,
+    lastLifecycleMessage: engineLifecycle.lastLifecycleMessage,
+    lastClosedTradeSummary: engineLifecycle.lastClosedTradeSummary,
+  };
+}
 
 function withLatestBridgeLogs(diag: BridgeDiagnostics): BridgeDiagnostics {
   return {
@@ -723,6 +896,11 @@ async function getActiveAccount(allowCachedFallback = false): Promise<AccountInf
         ...metrics,
       };
       lastKnownLiveAccount = resolved;
+      lastLiveAccountSnapshot = {
+        balance: resolved.balance,
+        realizedPnlToday: resolved.realizedPnlToday ?? 0,
+        equity: resolved.equity,
+      };
       return resolved;
     } catch (err) {
       if (allowCachedFallback && lastKnownLiveAccount) {
@@ -781,13 +959,41 @@ async function getActiveAccount(allowCachedFallback = false): Promise<AccountInf
   return { ...state.sandboxAccount };
 }
 
+function enrichLivePositions(rawPositions: OpenPosition[]): OpenPosition[] {
+  return rawPositions.map((pos) => {
+    const tracked = trackedLivePositions.get(pos.ticket);
+    const initialStopLoss =
+      tracked && tracked.initialStopLoss > 0
+        ? tracked.initialStopLoss
+        : pos.stopLoss > 0
+          ? pos.stopLoss
+          : pos.initialStopLoss;
+    const riskDist = initialStopLoss > 0 ? Math.abs(pos.openPrice - initialStopLoss) : 0;
+    const diff =
+      pos.direction === 'BUY'
+        ? pos.currentPrice - pos.openPrice
+        : pos.openPrice - pos.currentPrice;
+    const currentR = riskDist > 0 ? Number((diff / riskDist).toFixed(2)) : 0;
+    return {
+      ...pos,
+      initialStopLoss,
+      breakEvenApplied: tracked?.breakEvenApplied ?? pos.breakEvenApplied,
+      trailingStopActive: tracked?.trailingStopActive ?? pos.trailingStopActive,
+      currentR,
+    };
+  });
+}
+
 async function getActivePositions(): Promise<{ positions: OpenPosition[]; orders: PendingOrder[] }> {
   if (state.bridge.status === 'CONNECTED') {
     const live = await fetchFromBridge<{
       positions: OpenPosition[];
       orders: PendingOrder[];
     }>('/positions', undefined, 8000);
-    return live;
+    return {
+      positions: enrichLivePositions(live.positions),
+      orders: live.orders,
+    };
   }
   return {
     positions: state.openPositions,
@@ -850,6 +1056,7 @@ async function getMarketUniverse(): Promise<{
     }
     for (const spec of validSpecs) {
       if (!spec.bridgeFetchedAtMs) spec.bridgeFetchedAtMs = res.bridgeFetchedAtMs ?? nowMs;
+      symbolSpecCache.set(spec.symbol, spec);
     }
     if (res.accountLogin) state.bridge.accountLogin = res.accountLogin;
     if (res.accountServer) state.bridge.accountServer = res.accountServer;
@@ -1270,32 +1477,44 @@ async function requestGeminiConfirmation(
       })),
     });
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `Review this deterministic Exness MT5 setup strictly for structural quality, pivot headroom, and ADR exhaustion risks. Never claim guaranteed profits.\n\n${prompt}`,
-      config: {
-        systemInstruction:
-          'You are a conservative institutional trading risk reviewer. Evaluate technical confluence quality objectively. Output strict JSON.',
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            verdict: {
-              type: Type.STRING,
-              description: 'Must be CONFIRM or VETO',
+    const GEMINI_TIMEOUT_MS = 10000;
+    let geminiTimer: NodeJS.Timeout | undefined;
+    const response = await Promise.race([
+      ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Review this deterministic Exness MT5 setup strictly for structural quality, pivot headroom, and ADR exhaustion risks. Never claim guaranteed profits.\n\n${prompt}`,
+        config: {
+          systemInstruction:
+            'You are a conservative institutional trading risk reviewer. Evaluate technical confluence quality objectively. Output strict JSON.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              verdict: {
+                type: Type.STRING,
+                description: 'Must be CONFIRM or VETO',
+              },
+              confidence: {
+                type: Type.NUMBER,
+                description: 'Confidence score between 0.0 and 1.0',
+              },
+              rationale: {
+                type: Type.STRING,
+                description: 'Concise 1-2 sentence technical rationale',
+              },
             },
-            confidence: {
-              type: Type.NUMBER,
-              description: 'Confidence score between 0.0 and 1.0',
-            },
-            rationale: {
-              type: Type.STRING,
-              description: 'Concise 1-2 sentence technical rationale',
-            },
+            required: ['verdict', 'confidence', 'rationale'],
           },
-          required: ['verdict', 'confidence', 'rationale'],
         },
-      },
+      }),
+      new Promise<never>((_, reject) => {
+        geminiTimer = setTimeout(
+          () => reject(new Error(`Gemini confirmation timed out after ${GEMINI_TIMEOUT_MS}ms`)),
+          GEMINI_TIMEOUT_MS
+        );
+      }),
+    ]).finally(() => {
+      if (geminiTimer) clearTimeout(geminiTimer);
     });
 
     const parsed = JSON.parse((response.text ?? '{}').trim()) as {
@@ -1659,6 +1878,22 @@ async function executeTradeWithGuardrails(params: {
 
   if (state.bridge.status !== 'CONNECTED') {
     state.openPositions.unshift(pos);
+  } else {
+    trackedLivePositions.set(pos.ticket, {
+      position: pos,
+      initialStopLoss: pos.initialStopLoss,
+      breakEvenApplied: false,
+      trailingStopActive: false,
+      symbolDigits: spec.digits,
+      point: spec.point,
+      stopsLevel: spec.stopsLevel,
+      tickSize: spec.tickSize,
+      tickValue: spec.tickValue,
+      missCount: 0,
+      lastSeenMs: Date.now(),
+      baselineBalance: account.balance,
+      baselineRealizedPnlToday: account.realizedPnlToday ?? 0,
+    });
   }
   const executedAtMs = Date.now();
   state.recentExecutions.push({
@@ -1669,6 +1904,14 @@ async function executeTradeWithGuardrails(params: {
     closedBarTime: signalEval.snapshot.closedBarTime,
     executedAtMs,
   });
+  if (state.recentExecutions.length > 500) {
+    state.recentExecutions.splice(0, state.recentExecutions.length - 500);
+  }
+  engineLifecycle.lastTradeExecutedAtMs = executedAtMs;
+  setEngineLifecyclePhase(
+    'TRADE_EXECUTED',
+    `Executed ${params.sourceAction} ${signalEval.signal} ${spec.symbol} (${riskEval.lotSize.toFixed(2)} lots @ ${fillPrice.toFixed(spec.digits)}, ticket #${ticket}).`
+  );
 
   const postDuplicateStatus = evaluateDuplicateSignalStatus({
     symbol: spec.symbol,
@@ -1727,101 +1970,424 @@ async function executeTradeWithGuardrails(params: {
   return { executed: true, audit, position: pos };
 }
 
+function inferPriceDigits(pos: OpenPosition, cachedSpec?: ExnessSymbolSpec): number {
+  if (cachedSpec && Number.isFinite(cachedSpec.digits) && cachedSpec.digits >= 0) {
+    return cachedSpec.digits;
+  }
+  const s = String(pos.openPrice);
+  const dot = s.indexOf('.');
+  return dot >= 0 ? Math.min(6, Math.max(1, s.length - dot - 1)) : 2;
+}
+
+function recordCompletedTradeAndResume(closed: ClosedTrade) {
+  if (!state.closedTrades.some((t) => t.ticket === closed.ticket && t.closeTime === closed.closeTime)) {
+    state.closedTrades.unshift(closed);
+    if (state.closedTrades.length > 500) {
+      state.closedTrades.length = 500;
+    }
+  }
+  const closedAtMs = Date.now();
+  const sign = closed.profit >= 0 ? '+' : '';
+  const summary = `Position #${closed.ticket} (${closed.symbol} ${closed.direction}) closed via ${closed.closeReason} for ${sign}${closed.profit.toFixed(2)} (${sign}${closed.rMultiple.toFixed(2)}R).`;
+  engineLifecycle.lastPositionClosedAtMs = closedAtMs;
+  engineLifecycle.lastClosedTradeSummary = summary;
+
+  pushAudit({
+    id: `aud_close_${closedAtMs}_${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: closedAtMs,
+    symbol: closed.symbol,
+    timeframe: state.strategy.executionTimeframe,
+    contextTimeframe: state.strategy.contextTimeframe,
+    strategyName: computeStrategySignature(state.strategy, closed.accountMode),
+    dataSource:
+      state.bridge.status === 'CONNECTED' ? 'MT5_LOCAL_BRIDGE' : state.bridge.dataSource,
+    accountMode: closed.accountMode,
+    direction: closed.direction,
+    decision: 'EXECUTED',
+    summary: `POSITION CLOSED — ${summary}`,
+    exactReason: `${summary} ${state.engineRunning && !state.emergencyStopped ? 'Resuming continuous market scan immediately.' : ''}`,
+    lotSize: closed.volume,
+    entryPrice: closed.openPrice,
+    stopLoss: closed.stopLoss,
+    takeProfit: closed.takeProfit,
+    rules: [],
+    riskChecks: [],
+    executionTicket: closed.ticket,
+  });
+
+  if (state.engineRunning && !state.emergencyStopped) {
+    setEngineLifecyclePhase(
+      'RESUMING_MARKET_SCAN',
+      `${summary} Resuming continuous market scan immediately.`
+    );
+    triggerImmediateScanCallback?.();
+  } else if (state.emergencyStopped) {
+    setEngineLifecyclePhase(
+      'BLOCKED',
+      `${summary} Engine remains halted by Emergency Stop.`,
+      'Emergency Stop engaged — all autonomous execution halted'
+    );
+  } else {
+    setEngineLifecyclePhase('STOPPED', `${summary} Engine is manually stopped.`);
+  }
+}
+
 /**
- * Autonomous Break-Even, Trailing Stop, and SL/TP management for sandbox positions
- * (or sends modify requests to MT5 bridge when connected).
+ * Autonomous Break-Even, Trailing Stop, SL/TP management, and confirmed live MT5 close detection.
  */
 async function manageOpenPositionsLifecycle() {
-  if (state.bridge.status === 'CONNECTED' || state.openPositions.length === 0) return;
-  const specs = buildSandboxSymbolSpecs(Date.now());
+  if (managePositionsRunning) return;
+  managePositionsRunning = true;
+  try {
+    if (state.bridge.status === 'CONNECTED') {
+      // Never assume closure if bridge/terminal health or positions/account endpoints are unavailable
+      const health = await refreshBridgeHealth();
+      if (health.status !== 'CONNECTED' || !health.terminalConnected) {
+        return;
+      }
 
-  for (let i = state.openPositions.length - 1; i >= 0; i--) {
-    const pos = state.openPositions[i];
-    const spec = specs.find((s) => s.symbol === pos.symbol);
-    if (!spec) continue;
+      let livePositions: OpenPosition[] = [];
+      let liveAccount: AccountInfo;
+      try {
+        const [live, acct] = await Promise.all([
+          fetchFromBridge<{ positions: OpenPosition[]; orders: PendingOrder[] }>(
+            '/positions',
+            undefined,
+            8000
+          ),
+          getActiveAccount(false),
+        ]);
+        livePositions = live.positions;
+        liveAccount = acct;
+      } catch {
+        // Temporary or failed MT5 response: keep trackedLivePositions untouched; never infer closure
+        return;
+      }
 
-    const mktPrice = pos.direction === 'BUY' ? spec.bid : spec.ask;
-    pos.currentPrice = mktPrice;
-    const riskDist = Math.abs(pos.openPrice - pos.initialStopLoss);
-    const diff = pos.direction === 'BUY' ? mktPrice - pos.openPrice : pos.openPrice - mktPrice;
-    pos.currentR = riskDist > 0 ? Number((diff / riskDist).toFixed(2)) : 0;
+      const activeTickets = new Set<string>();
+      for (const pos of livePositions) {
+        activeTickets.add(pos.ticket);
+        const cachedSpec = symbolSpecCache.get(pos.symbol);
+        const digits = inferPriceDigits(pos, cachedSpec);
+        const point = cachedSpec?.point ?? Math.pow(10, -digits);
+        const stopsLevel = cachedSpec?.stopsLevel ?? 10;
+        const factor = Math.pow(10, digits);
 
-    // Check SL / TP hit in sandbox
-    const hitSl =
-      (pos.direction === 'BUY' && mktPrice <= pos.stopLoss) ||
-      (pos.direction === 'SELL' && mktPrice >= pos.stopLoss);
-    const hitTp =
-      (pos.direction === 'BUY' && mktPrice >= pos.takeProfit) ||
-      (pos.direction === 'SELL' && mktPrice <= pos.takeProfit);
-
-    if (hitSl || hitTp) {
-      const closePrice = hitTp ? pos.takeProfit : pos.stopLoss;
-      const closeDiff =
-        pos.direction === 'BUY' ? closePrice - pos.openPrice : pos.openPrice - closePrice;
-      const pnl = Number(((closeDiff / spec.tickSize) * spec.tickValue * pos.volume).toFixed(2));
-      state.sandboxAccount.balance = Number((state.sandboxAccount.balance + pnl).toFixed(2));
-      state.closedTrades.unshift({
-        ticket: pos.ticket,
-        symbol: pos.symbol,
-        direction: pos.direction,
-        volume: pos.volume,
-        openPrice: pos.openPrice,
-        closePrice,
-        stopLoss: pos.initialStopLoss,
-        takeProfit: pos.takeProfit,
-        openTime: pos.openTime,
-        closeTime: Math.floor(Date.now() / 1000),
-        profit: pnl,
-        swap: 0,
-        commission: 0,
-        rMultiple: riskDist > 0 ? Number((closeDiff / riskDist).toFixed(2)) : 0,
-        closeReason: hitTp
-          ? 'TP'
-          : pos.trailingStopActive
-            ? 'TRAILING_SL'
-            : pos.breakEvenApplied
-              ? 'BREAK_EVEN_SL'
-              : 'SL',
-        accountMode: pos.accountMode,
-      });
-      state.openPositions.splice(i, 1);
-      continue;
-    }
-
-    // Autonomous Break-Even
-    if (
-      state.strategy.enableBreakEven &&
-      !pos.breakEvenApplied &&
-      pos.currentR >= state.strategy.breakEvenTriggerR
-    ) {
-      const factor = Math.pow(10, spec.digits);
-      const offset = riskDist * state.strategy.breakEvenOffsetR;
-      const newSl =
-        pos.direction === 'BUY'
-          ? Math.round((pos.openPrice + offset) * factor) / factor
-          : Math.round((pos.openPrice - offset) * factor) / factor;
-      pos.stopLoss = newSl;
-      pos.breakEvenApplied = true;
-    }
-
-    // Autonomous Trailing Stop
-    if (state.strategy.enableTrailingStop && pos.currentR >= state.strategy.trailingStartR) {
-      const factor = Math.pow(10, spec.digits);
-      const stepDist = riskDist * state.strategy.trailingStepR;
-      if (pos.direction === 'BUY') {
-        const candidate = Math.round((mktPrice - stepDist) * factor) / factor;
-        if (candidate > pos.stopLoss) {
-          pos.stopLoss = candidate;
-          pos.trailingStopActive = true;
+        let tracked = trackedLivePositions.get(pos.ticket);
+        if (!tracked) {
+          tracked = {
+            position: pos,
+            initialStopLoss: pos.stopLoss > 0 ? pos.stopLoss : pos.initialStopLoss,
+            breakEvenApplied: false,
+            trailingStopActive: false,
+            symbolDigits: digits,
+            point,
+            stopsLevel,
+            tickSize: cachedSpec?.tickSize ?? point,
+            tickValue: cachedSpec?.tickValue ?? 1.0,
+            missCount: 0,
+            lastSeenMs: Date.now(),
+            baselineBalance:
+              lastLiveAccountSnapshot?.balance ?? liveAccount.balance,
+            baselineRealizedPnlToday:
+              lastLiveAccountSnapshot?.realizedPnlToday ?? (liveAccount.realizedPnlToday ?? 0),
+          };
+          trackedLivePositions.set(pos.ticket, tracked);
+        } else {
+          tracked.missCount = 0;
+          tracked.lastSeenMs = Date.now();
+          tracked.symbolDigits = digits;
+          tracked.point = point;
+          tracked.stopsLevel = stopsLevel;
+          if (tracked.initialStopLoss <= 0 && pos.stopLoss > 0) {
+            tracked.initialStopLoss = pos.stopLoss;
+          }
+          tracked.position = {
+            ...pos,
+            initialStopLoss: tracked.initialStopLoss,
+            breakEvenApplied: tracked.breakEvenApplied,
+            trailingStopActive: tracked.trailingStopActive,
+          };
         }
-      } else {
-        const candidate = Math.round((mktPrice + stepDist) * factor) / factor;
-        if (candidate < pos.stopLoss) {
-          pos.stopLoss = candidate;
-          pos.trailingStopActive = true;
+
+        const riskDist =
+          tracked.initialStopLoss > 0 ? Math.abs(pos.openPrice - tracked.initialStopLoss) : 0;
+        const diff =
+          pos.direction === 'BUY'
+            ? pos.currentPrice - pos.openPrice
+            : pos.openPrice - pos.currentPrice;
+        const currentR = riskDist > 0 ? Number((diff / riskDist).toFixed(2)) : 0;
+        tracked.position.currentR = currentR;
+
+        if (state.engineRunning && !state.emergencyStopped) {
+          setEngineLifecyclePhase(
+            'POSITION_BEING_MANAGED',
+            `Managing live MT5 position #${pos.ticket} (${pos.symbol} ${pos.direction}, ${currentR >= 0 ? '+' : ''}${currentR.toFixed(2)}R).`
+          );
+        }
+
+        const minStopDist = Math.max(stopsLevel, 2) * point;
+        let desiredSl = pos.stopLoss;
+        let nextBe = tracked.breakEvenApplied;
+        let nextTrail = tracked.trailingStopActive;
+
+        // Autonomous Break-Even on live MT5 position
+        if (
+          state.strategy.enableBreakEven &&
+          !tracked.breakEvenApplied &&
+          riskDist > 0 &&
+          currentR >= state.strategy.breakEvenTriggerR
+        ) {
+          const offset = riskDist * state.strategy.breakEvenOffsetR;
+          const beSl =
+            pos.direction === 'BUY'
+              ? Math.round((pos.openPrice + offset) * factor) / factor
+              : Math.round((pos.openPrice - offset) * factor) / factor;
+          const validBe =
+            pos.direction === 'BUY'
+              ? beSl > desiredSl && beSl <= pos.currentPrice - minStopDist
+              : (desiredSl <= 0 || beSl < desiredSl) && beSl >= pos.currentPrice + minStopDist;
+          if (validBe) {
+            desiredSl = beSl;
+            nextBe = true;
+          }
+        }
+
+        // Autonomous Trailing Stop on live MT5 position
+        if (
+          state.strategy.enableTrailingStop &&
+          riskDist > 0 &&
+          currentR >= state.strategy.trailingStartR
+        ) {
+          const stepDist = riskDist * state.strategy.trailingStepR;
+          const trailCandidate =
+            pos.direction === 'BUY'
+              ? Math.round((pos.currentPrice - stepDist) * factor) / factor
+              : Math.round((pos.currentPrice + stepDist) * factor) / factor;
+          const validTrail =
+            pos.direction === 'BUY'
+              ? trailCandidate > desiredSl + point * 0.5 &&
+                trailCandidate <= pos.currentPrice - minStopDist
+              : (desiredSl <= 0 || trailCandidate < desiredSl - point * 0.5) &&
+                trailCandidate >= pos.currentPrice + minStopDist;
+          if (validTrail) {
+            desiredSl = trailCandidate;
+            nextTrail = true;
+          }
+        }
+
+        if (desiredSl !== pos.stopLoss && desiredSl > 0) {
+          try {
+            await fetchFromBridge('/position/modify', {
+              method: 'POST',
+              body: JSON.stringify({
+                ticket: Number(pos.ticket),
+                stopLoss: desiredSl,
+                takeProfit: pos.takeProfit,
+              }),
+            });
+            tracked.breakEvenApplied = nextBe;
+            tracked.trailingStopActive = nextTrail;
+            tracked.position.stopLoss = desiredSl;
+            tracked.position.breakEvenApplied = nextBe;
+            tracked.position.trailingStopActive = nextTrail;
+          } catch {
+            // Keep existing SL state if broker rejected temporary distance or reconnect occurs
+          }
+        }
+      }
+
+      // Confirm missing live tickets only after consecutive healthy MT5 /positions + /account confirmations
+      const closedEntries: Array<[string, TrackedLivePosition]> = [];
+      for (const [ticket, tracked] of Array.from(trackedLivePositions.entries())) {
+        if (activeTickets.has(ticket)) continue;
+        tracked.missCount += 1;
+        if (tracked.missCount < 2) {
+          continue;
+        }
+
+        // Confirm once more via fresh /positions before finalizing closure
+        try {
+          const confirmLive = await fetchFromBridge<{
+            positions: OpenPosition[];
+            orders: PendingOrder[];
+          }>('/positions', undefined, 8000);
+          if (confirmLive.positions.some((p) => p.ticket === ticket)) {
+            tracked.missCount = 0;
+            continue;
+          }
+        } catch {
+          // Do not assume closure on a failed confirmation call
+          continue;
+        }
+
+        closedEntries.push([ticket, tracked]);
+      }
+
+      for (const [ticket, tracked] of closedEntries) {
+        const p = tracked.position;
+        const realizedDelta = Number(
+          ((liveAccount.realizedPnlToday ?? 0) - tracked.baselineRealizedPnlToday).toFixed(2)
+        );
+        const balanceDelta = Number((liveAccount.balance - tracked.baselineBalance).toFixed(2));
+        const closedPnl =
+          closedEntries.length === 1
+            ? Math.abs(realizedDelta) > 0.005
+              ? realizedDelta
+              : Math.abs(balanceDelta) > 0.005
+                ? balanceDelta
+                : Number((p.profit + p.swap + p.commission).toFixed(2))
+            : Number((p.profit + p.swap + p.commission).toFixed(2));
+        const riskDist =
+          tracked.initialStopLoss > 0 ? Math.abs(p.openPrice - tracked.initialStopLoss) : 0;
+        const estimatedClosePrice = p.currentPrice;
+        const closeDiff =
+          p.direction === 'BUY'
+            ? estimatedClosePrice - p.openPrice
+            : p.openPrice - estimatedClosePrice;
+        const rMultiple =
+          riskDist > 0 ? Number((closeDiff / riskDist).toFixed(2)) : 0;
+        const closeReason: ClosedTrade['closeReason'] =
+          tracked.trailingStopActive && closedPnl >= 0
+            ? 'TRAILING_SL'
+            : tracked.breakEvenApplied && closedPnl >= 0
+              ? 'BREAK_EVEN_SL'
+              : closedPnl >= 0
+                ? 'TP'
+                : 'SL';
+
+        trackedLivePositions.delete(ticket);
+        recordCompletedTradeAndResume({
+          ticket,
+          symbol: p.symbol,
+          direction: p.direction,
+          volume: p.volume,
+          openPrice: p.openPrice,
+          closePrice: estimatedClosePrice,
+          stopLoss: tracked.initialStopLoss,
+          takeProfit: p.takeProfit,
+          openTime: p.openTime,
+          closeTime: Math.floor(Date.now() / 1000),
+          profit: closedPnl,
+          swap: p.swap,
+          commission: p.commission,
+          rMultiple,
+          closeReason,
+          accountMode: p.accountMode,
+        });
+      }
+      if (closedEntries.length > 0) {
+        for (const remaining of trackedLivePositions.values()) {
+          remaining.baselineBalance = liveAccount.balance;
+          remaining.baselineRealizedPnlToday = liveAccount.realizedPnlToday ?? 0;
+        }
+      }
+      return;
+    }
+
+    // Offline Sandbox position management (only when bridge is offline)
+    if (state.openPositions.length === 0) return;
+    const specs = buildSandboxSymbolSpecs(Date.now());
+
+    for (let i = state.openPositions.length - 1; i >= 0; i--) {
+      const pos = state.openPositions[i];
+      const spec = specs.find((s) => s.symbol === pos.symbol);
+      if (!spec) continue;
+
+      const mktPrice = pos.direction === 'BUY' ? spec.bid : spec.ask;
+      pos.currentPrice = mktPrice;
+      const riskDist = Math.abs(pos.openPrice - pos.initialStopLoss);
+      const diff = pos.direction === 'BUY' ? mktPrice - pos.openPrice : pos.openPrice - mktPrice;
+      pos.currentR = riskDist > 0 ? Number((diff / riskDist).toFixed(2)) : 0;
+      pos.profit = Number(((diff / spec.tickSize) * spec.tickValue * pos.volume).toFixed(2));
+
+      // Check SL / TP hit in sandbox
+      const hitSl =
+        (pos.direction === 'BUY' && mktPrice <= pos.stopLoss) ||
+        (pos.direction === 'SELL' && mktPrice >= pos.stopLoss);
+      const hitTp =
+        (pos.direction === 'BUY' && mktPrice >= pos.takeProfit) ||
+        (pos.direction === 'SELL' && mktPrice <= pos.takeProfit);
+
+      if (hitSl || hitTp) {
+        const closePrice = hitTp ? pos.takeProfit : pos.stopLoss;
+        const closeDiff =
+          pos.direction === 'BUY' ? closePrice - pos.openPrice : pos.openPrice - closePrice;
+        const pnl = Number(((closeDiff / spec.tickSize) * spec.tickValue * pos.volume).toFixed(2));
+        state.sandboxAccount.balance = Number((state.sandboxAccount.balance + pnl).toFixed(2));
+        const closed: ClosedTrade = {
+          ticket: pos.ticket,
+          symbol: pos.symbol,
+          direction: pos.direction,
+          volume: pos.volume,
+          openPrice: pos.openPrice,
+          closePrice,
+          stopLoss: pos.initialStopLoss,
+          takeProfit: pos.takeProfit,
+          openTime: pos.openTime,
+          closeTime: Math.floor(Date.now() / 1000),
+          profit: pnl,
+          swap: 0,
+          commission: 0,
+          rMultiple: riskDist > 0 ? Number((closeDiff / riskDist).toFixed(2)) : 0,
+          closeReason: hitTp
+            ? 'TP'
+            : pos.trailingStopActive
+              ? 'TRAILING_SL'
+              : pos.breakEvenApplied
+                ? 'BREAK_EVEN_SL'
+                : 'SL',
+          accountMode: pos.accountMode,
+        };
+        state.openPositions.splice(i, 1);
+        recordCompletedTradeAndResume(closed);
+        continue;
+      }
+
+      if (state.engineRunning && !state.emergencyStopped) {
+        setEngineLifecyclePhase(
+          'POSITION_BEING_MANAGED',
+          `Managing sandbox position #${pos.ticket} (${pos.symbol} ${pos.direction}, ${pos.currentR >= 0 ? '+' : ''}${pos.currentR.toFixed(2)}R).`
+        );
+      }
+
+      // Autonomous Break-Even
+      if (
+        state.strategy.enableBreakEven &&
+        !pos.breakEvenApplied &&
+        pos.currentR >= state.strategy.breakEvenTriggerR
+      ) {
+        const factor = Math.pow(10, spec.digits);
+        const offset = riskDist * state.strategy.breakEvenOffsetR;
+        const newSl =
+          pos.direction === 'BUY'
+            ? Math.round((pos.openPrice + offset) * factor) / factor
+            : Math.round((pos.openPrice - offset) * factor) / factor;
+        pos.stopLoss = newSl;
+        pos.breakEvenApplied = true;
+      }
+
+      // Autonomous Trailing Stop
+      if (state.strategy.enableTrailingStop && pos.currentR >= state.strategy.trailingStartR) {
+        const factor = Math.pow(10, spec.digits);
+        const stepDist = riskDist * state.strategy.trailingStepR;
+        if (pos.direction === 'BUY') {
+          const candidate = Math.round((mktPrice - stepDist) * factor) / factor;
+          if (candidate > pos.stopLoss) {
+            pos.stopLoss = candidate;
+            pos.trailingStopActive = true;
+          }
+        } else {
+          const candidate = Math.round((mktPrice + stepDist) * factor) / factor;
+          if (candidate < pos.stopLoss) {
+            pos.stopLoss = candidate;
+            pos.trailingStopActive = true;
+          }
         }
       }
     }
+  } finally {
+    managePositionsRunning = false;
   }
 }
 
@@ -1835,7 +2401,7 @@ async function startServer() {
   // Periodic autonomous position lifecycle & bridge heartbeat check
   setInterval(() => {
     void manageOpenPositionsLifecycle();
-  }, 5000);
+  }, POSITION_MANAGER_INTERVAL_MS);
 
   interface MarketScanPayload {
     scannedAtMs: number;
@@ -1846,13 +2412,17 @@ async function startServer() {
     symbolErrors: { symbol: string; error: string }[];
     markets: Record<string, unknown>[];
     continuousScannerActive: boolean;
+    engineRunning: boolean;
+    engineStatus: EngineLifecycleStatus;
     scannerTickCount: number;
   }
 
-  let scannerTickCount = 0;
   let lastContinuousScan: MarketScanPayload | null = null;
   const lastAuditFingerprintBySymbol = new Map<string, string>();
   let continuousScannerRunning = false;
+  let scannerTimer: NodeJS.Timeout | null = null;
+  let activeScanPromise: Promise<{ payload: MarketScanPayload; logs: AuditTrailEntry[] }> | null =
+    null;
 
   async function runUnifiedMarketScan(options: {
     category?: string;
@@ -1863,6 +2433,16 @@ async function startServer() {
     const category = options.category || 'ALL';
     const forceRefresh = Boolean(options.forceRefresh);
     activeMarketScanCount++;
+    const scanStartMs = Date.now();
+    if (options.executeAutoTrades) {
+      engineLifecycle.lastScanStartedAtMs = scanStartMs;
+      if (state.engineRunning && !state.emergencyStopped) {
+        setEngineLifecyclePhase(
+          'EVALUATING_MARKETS',
+          `Evaluating ${category === 'ALL' ? 'all enabled Exness' : category} markets across 9 confluence rules...`
+        );
+      }
+    }
     const cycleLogs: AuditTrailEntry[] = [];
 
     try {
@@ -1875,7 +2455,11 @@ async function startServer() {
           label: 'Market data unavailable',
           detail: dataError,
         };
-        if (options.logAuditMode === 'ALL' || (options.logAuditMode === 'TRANSITIONS_ONLY' && lastAuditFingerprintBySymbol.get('ALL') !== dataError)) {
+        if (
+          options.logAuditMode === 'ALL' ||
+          (options.logAuditMode === 'TRANSITIONS_ONLY' &&
+            lastAuditFingerprintBySymbol.get('ALL') !== dataError)
+        ) {
           lastAuditFingerprintBySymbol.set('ALL', dataError);
           const errAudit: AuditTrailEntry = {
             id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1883,7 +2467,7 @@ async function startServer() {
             symbol: 'ALL',
             timeframe: state.strategy.executionTimeframe,
             contextTimeframe: state.strategy.contextTimeframe,
-            strategyName: computeStrategySignature(state.strategy),
+            strategyName: computeStrategySignature(state.strategy, state.requestedMode),
             dataSource: state.bridge.dataSource,
             accountMode: state.requestedMode,
             direction: 'NONE',
@@ -1899,6 +2483,10 @@ async function startServer() {
           pushAudit(errAudit);
           cycleLogs.push(errAudit);
         }
+        if (options.executeAutoTrades && state.engineRunning && !state.emergencyStopped) {
+          engineLifecycle.lastScanCompletedAtMs = Date.now();
+          setEngineLifecyclePhase('BLOCKED', dataError, dataError);
+        }
         return {
           payload: {
             scannedAtMs: Date.now(),
@@ -1908,8 +2496,10 @@ async function startServer() {
             count: 0,
             symbolErrors: [],
             markets: [],
-            continuousScannerActive: true,
-            scannerTickCount,
+            continuousScannerActive: state.engineRunning && !state.emergencyStopped,
+            engineRunning: state.engineRunning && !state.emergencyStopped,
+            engineStatus: getEngineLifecycleStatus(),
+            scannerTickCount: engineLifecycle.scannerTickCount,
           },
           logs: cycleLogs,
         };
@@ -1925,7 +2515,11 @@ async function startServer() {
           label: 'Market data unavailable',
           detail: dataError,
         };
-        if (options.logAuditMode === 'ALL' || (options.logAuditMode === 'TRANSITIONS_ONLY' && lastAuditFingerprintBySymbol.get('ALL') !== dataError)) {
+        if (
+          options.logAuditMode === 'ALL' ||
+          (options.logAuditMode === 'TRANSITIONS_ONLY' &&
+            lastAuditFingerprintBySymbol.get('ALL') !== dataError)
+        ) {
           lastAuditFingerprintBySymbol.set('ALL', dataError);
           const errAudit: AuditTrailEntry = {
             id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -1933,7 +2527,7 @@ async function startServer() {
             symbol: 'ALL',
             timeframe: state.strategy.executionTimeframe,
             contextTimeframe: state.strategy.contextTimeframe,
-            strategyName: computeStrategySignature(state.strategy),
+            strategyName: computeStrategySignature(state.strategy, state.requestedMode),
             dataSource: state.bridge.dataSource,
             accountMode: state.requestedMode,
             direction: 'NONE',
@@ -1949,6 +2543,10 @@ async function startServer() {
           pushAudit(errAudit);
           cycleLogs.push(errAudit);
         }
+        if (options.executeAutoTrades && state.engineRunning && !state.emergencyStopped) {
+          engineLifecycle.lastScanCompletedAtMs = Date.now();
+          setEngineLifecyclePhase('BLOCKED', dataError, dataError);
+        }
         return {
           payload: {
             scannedAtMs: Date.now(),
@@ -1958,8 +2556,10 @@ async function startServer() {
             count: 0,
             symbolErrors: [],
             markets: [],
-            continuousScannerActive: true,
-            scannerTickCount,
+            continuousScannerActive: state.engineRunning && !state.emergencyStopped,
+            engineRunning: state.engineRunning && !state.emergencyStopped,
+            engineStatus: getEngineLifecycleStatus(),
+            scannerTickCount: engineLifecycle.scannerTickCount,
           },
           logs: cycleLogs,
         };
@@ -1985,6 +2585,8 @@ async function startServer() {
 
       const markets: Record<string, unknown>[] = [];
       const symbolErrors: { symbol: string; error: string }[] = [];
+      let executedInCycle = 0;
+      let cycleBlockedReason: string | null = null;
 
       for (let i = 0; i < settled.length; i++) {
         const item = settled[i];
@@ -2074,36 +2676,67 @@ async function startServer() {
             risk: state.risk,
             strategySignature,
           });
+          if (!riskEval.approved && !cycleBlockedReason && !riskEval.duplicateStatus.duplicateBlocked) {
+            cycleBlockedReason = `${spec.symbol}: ${riskEval.rejectionReason || 'Blocked by risk safeguard'}`;
+          }
         }
 
         if (
           options.executeAutoTrades &&
           evaluation.signal !== 'NONE' &&
           state.autoTradeArmed &&
-          !state.emergencyStopped
+          !state.emergencyStopped &&
+          state.engineRunning
         ) {
-          const outcome = await executeTradeWithGuardrails({
-            spec,
-            signalEval: evaluation,
-            dataSource: universe.dataSource,
-            openPositions: activePositions,
-            requireAiGate: state.strategy.enableAiConfirmation,
-            sourceAction: 'AUTO',
-          });
-          if (outcome.executed) {
-            const { positions: refreshedPositions } = await getActivePositions();
-            activePositions.splice(0, activePositions.length, ...refreshedPositions);
+          // Avoid flooding executeTradeWithGuardrails & audit trail every 2.5s when already rejected on identical state
+          const preBlockFp =
+            riskEval && !riskEval.approved
+              ? `PREBLOCK:${evaluation.signal}:${evaluation.snapshot.closedBarTime}:${riskEval.rejectionReason || ''}`
+              : null;
+
+          if (
+            preBlockFp &&
+            options.logAuditMode === 'TRANSITIONS_ONLY' &&
+            lastAuditFingerprintBySymbol.get(spec.symbol) === preBlockFp
+          ) {
+            diagnostic = buildDiagnosticForSetup({
+              evaluation,
+              strategyName: strategySignature,
+              conditionsFailed,
+              duplicateStatus,
+              priorEvaluatedClosedBarTime: priorEvaluatedBar,
+              riskEval,
+              autoTradeArmed: state.autoTradeArmed,
+              emergencyStopped: state.emergencyStopped,
+            });
+          } else {
+            const outcome = await executeTradeWithGuardrails({
+              spec,
+              signalEval: evaluation,
+              dataSource: universe.dataSource,
+              openPositions: activePositions,
+              requireAiGate: state.strategy.enableAiConfirmation,
+              sourceAction: 'AUTO',
+            });
+            if (outcome.executed) {
+              executedInCycle++;
+              const { positions: refreshedPositions } = await getActivePositions();
+              activePositions.splice(0, activePositions.length, ...refreshedPositions);
+            } else if (!cycleBlockedReason && !outcome.audit.duplicateStatus?.duplicateBlocked) {
+              cycleBlockedReason = `${spec.symbol}: ${outcome.audit.exactReason || outcome.audit.summary}`;
+            }
+            diagnostic = outcome.audit.diagnostic || {
+              category: outcome.executed ? 'EXECUTED' : 'EXECUTION_ERROR',
+              label: outcome.executed ? 'Executed' : 'Execution error',
+              detail: outcome.audit.exactReason || outcome.audit.summary,
+            };
+            lastAuditFingerprintBySymbol.set(
+              spec.symbol,
+              preBlockFp ??
+                `${outcome.audit.decision}:${evaluation.snapshot.closedBarTime}:${diagnostic.category}`
+            );
+            cycleLogs.push(outcome.audit);
           }
-          diagnostic = outcome.audit.diagnostic || {
-            category: outcome.executed ? 'EXECUTED' : 'EXECUTION_ERROR',
-            label: outcome.executed ? 'Executed' : 'Execution error',
-            detail: outcome.audit.exactReason || outcome.audit.summary,
-          };
-          lastAuditFingerprintBySymbol.set(
-            spec.symbol,
-            `${outcome.audit.decision}:${evaluation.snapshot.closedBarTime}:${diagnostic.category}`
-          );
-          cycleLogs.push(outcome.audit);
         } else {
           const quoteAnchorMs = spec.bridgeFetchedAtMs ?? spec.tickTimestampMs;
           const quoteAgeMs = Math.max(0, Date.now() - quoteAnchorMs);
@@ -2156,7 +2789,9 @@ async function startServer() {
                 matchingScore: evaluation.matchingScore ?? evaluation.passedCount,
                 buyScore: evaluation.buyScore ?? evaluation.directionalBias?.buyScore,
                 sellScore: evaluation.sellScore ?? evaluation.directionalBias?.sellScore,
-                requiredThreshold: evaluation.requiredThreshold ?? getRequiredConfluenceScore(state.strategy, state.requestedMode),
+                requiredThreshold:
+                  evaluation.requiredThreshold ??
+                  getRequiredConfluenceScore(state.strategy, state.requestedMode),
                 totalRules: evaluation.totalRules,
                 decision,
                 summary: `${diagnostic.label}: ${diagnostic.detail}`,
@@ -2210,18 +2845,61 @@ async function startServer() {
       }
       state.bridge = withLatestBridgeLogs(state.bridge);
 
+      const completedAtMs = Date.now();
+      if (options.executeAutoTrades) {
+        engineLifecycle.lastScanCompletedAtMs = completedAtMs;
+        const effectiveBlocker = getEffectiveExecutionBlocker() || cycleBlockedReason;
+        if (state.emergencyStopped) {
+          setEngineLifecyclePhase(
+            'BLOCKED',
+            'Emergency Stop engaged — all autonomous execution halted.',
+            'Emergency Stop engaged — all autonomous execution halted'
+          );
+        } else if (!state.engineRunning) {
+          setEngineLifecyclePhase('STOPPED', 'Engine manually stopped.');
+        } else if (executedInCycle > 0) {
+          setEngineLifecyclePhase(
+            'TRADE_EXECUTED',
+            `Executed ${executedInCycle} qualifying trade(s); managing open position(s) while continuing market scan.`
+          );
+        } else if (activePositions.length > 0) {
+          setEngineLifecyclePhase(
+            'POSITION_BEING_MANAGED',
+            `Managing ${activePositions.length} open position(s) while continuous scanner stays active.`,
+            effectiveBlocker
+          );
+        } else if (effectiveBlocker) {
+          setEngineLifecyclePhase(
+            'BLOCKED',
+            `Scanner active; execution blocked: ${effectiveBlocker}`,
+            effectiveBlocker
+          );
+        } else {
+          setEngineLifecyclePhase(
+            'CONTINUOUS_SCANNER_ACTIVE',
+            `Scanned ${markets.length} markets; continuous scanner active for next qualifying setup.`
+          );
+        }
+      }
+
       const payload: MarketScanPayload = {
-        scannedAtMs: Date.now(),
+        scannedAtMs: completedAtMs,
         dataSource: overallError ? 'MT5_DATA_ERROR' : universe.dataSource,
         dataError: overallError,
         bridge: state.bridge,
         count: markets.length,
         symbolErrors,
         markets,
-        continuousScannerActive: true,
-        scannerTickCount,
+        continuousScannerActive: state.engineRunning && !state.emergencyStopped,
+        engineRunning: state.engineRunning && !state.emergencyStopped,
+        engineStatus: getEngineLifecycleStatus(),
+        scannerTickCount: engineLifecycle.scannerTickCount,
       };
-      if (category === 'ALL') {
+      if (
+        category === 'ALL' &&
+        (options.executeAutoTrades || !lastContinuousScan) &&
+        payload.scannedAtMs >= (lastContinuousScan?.scannedAtMs ?? 0)
+      ) {
         lastContinuousScan = payload;
       }
       return { payload, logs: cycleLogs };
@@ -2230,32 +2908,79 @@ async function startServer() {
     }
   }
 
-  // Continuous sequential market scanner loop (never uses arbitrary signal/post-trade waiting timers)
-  const scheduleContinuousScanner = (delayMs = 2500) => {
-    setTimeout(async () => {
+  function clearScannerTimer() {
+    if (scannerTimer) {
+      clearTimeout(scannerTimer);
+      scannerTimer = null;
+    }
+  }
+
+  // Continuous sequential market scanner loop (zero arbitrary cooldowns or post-trade waiting timers)
+  const scheduleContinuousScanner = (delayMs = SCANNER_INTERVAL_MS) => {
+    clearScannerTimer();
+    if (!state.engineRunning || state.emergencyStopped) {
+      return;
+    }
+    scannerTimer = setTimeout(async () => {
+      scannerTimer = null;
+      if (!state.engineRunning || state.emergencyStopped) {
+        return;
+      }
       try {
-        if (!continuousScannerRunning && activeMarketScanCount === 0) {
+        if (!continuousScannerRunning) {
           continuousScannerRunning = true;
-          scannerTickCount++;
-          await runUnifiedMarketScan({
-            category: 'ALL',
-            forceRefresh: false,
-            logAuditMode: 'TRANSITIONS_ONLY',
-            executeAutoTrades: true,
-          });
+          if (activeScanPromise) {
+            try {
+              await activeScanPromise;
+            } catch {
+              // Proceed with authoritative scan after competing scan finishes
+            }
+          }
+          if (state.engineRunning && !state.emergencyStopped) {
+            engineLifecycle.scannerTickCount++;
+            const p = runUnifiedMarketScan({
+              category: 'ALL',
+              forceRefresh: false,
+              logAuditMode: 'TRANSITIONS_ONLY',
+              executeAutoTrades: true,
+            });
+            activeScanPromise = p;
+            try {
+              await p;
+            } finally {
+              if (activeScanPromise === p) {
+                activeScanPromise = null;
+              }
+            }
+          }
         }
       } catch {
         // Diagnostic state is captured inside runUnifiedMarketScan / bridge logs
       } finally {
         continuousScannerRunning = false;
-        scheduleContinuousScanner(2500);
+        if (state.engineRunning && !state.emergencyStopped) {
+          scheduleContinuousScanner(SCANNER_INTERVAL_MS);
+        }
       }
     }, delayMs);
   };
 
+  triggerImmediateScanCallback = () => {
+    if (state.engineRunning && !state.emergencyStopped) {
+      scheduleContinuousScanner(0);
+    }
+  };
+
   app.get('/api/health', async (_req: Request, res: Response) => {
     const bridge = await refreshBridgeHealth();
-    res.json({ ok: true, bridge, continuousScannerActive: true, scannerTickCount });
+    res.json({
+      ok: true,
+      bridge,
+      continuousScannerActive: state.engineRunning && !state.emergencyStopped,
+      engineRunning: state.engineRunning && !state.emergencyStopped,
+      engineStatus: getEngineLifecycleStatus(),
+      scannerTickCount: engineLifecycle.scannerTickCount,
+    });
   });
 
   app.get('/api/workspace', async (_req: Request, res: Response) => {
@@ -2275,8 +3000,12 @@ async function startServer() {
       }
     }
 
-    let positions = state.openPositions;
-    let orders = state.pendingOrders;
+    let positions =
+      state.bridge.status === 'CONNECTED'
+        ? Array.from(trackedLivePositions.values()).map((t) => t.position)
+        : state.openPositions;
+    let orders: PendingOrder[] =
+      state.bridge.status === 'CONNECTED' ? [] : state.pendingOrders;
 
     if (state.bridge.status === 'CONNECTED' && activeMarketScanCount === 0) {
       try {
@@ -2284,18 +3013,20 @@ async function startServer() {
         positions = live.positions;
         orders = live.orders;
       } catch {
-        // Retain empty/last known if transient
+        // Retain trackedLivePositions if transient
       }
     }
 
     res.json({
       requestedMode: state.requestedMode,
       realModeConfirmed: state.realModeConfirmed,
+      engineRunning: state.engineRunning && !state.emergencyStopped,
       autoTradeArmed: state.autoTradeArmed,
       emergencyStopped: state.emergencyStopped,
       allowOfflineSandbox: state.allowOfflineSandbox,
-      continuousScannerActive: true,
-      scannerTickCount,
+      continuousScannerActive: state.engineRunning && !state.emergencyStopped,
+      engineStatus: getEngineLifecycleStatus(),
+      scannerTickCount: engineLifecycle.scannerTickCount,
       lastScanAtMs: lastContinuousScan?.scannedAtMs ?? null,
       accountError,
       strategy: state.strategy,
@@ -2315,15 +3046,29 @@ async function startServer() {
     const category = typeof req.query.category === 'string' ? req.query.category : 'ALL';
     const forceRefresh = req.query.force === '1' || req.query.force === 'true';
 
-    // Serve fresh continuous scan snapshot without hammering MT5 IPC unless forced or stale
+    // Serve authoritative continuous scan snapshot so dashboard polling NEVER starves auto-trading scans
+    const maxCacheAgeMs = Math.max(SCANNER_INTERVAL_MS * 3, 8000);
     if (
       !forceRefresh &&
       category === 'ALL' &&
       lastContinuousScan &&
-      Date.now() - lastContinuousScan.scannedAtMs < 2000 &&
-      activeMarketScanCount > 0
+      (Date.now() - lastContinuousScan.scannedAtMs < maxCacheAgeMs ||
+        continuousScannerRunning ||
+        state.engineRunning)
     ) {
-      res.json(lastContinuousScan);
+      res.json({
+        ...lastContinuousScan,
+        continuousScannerActive: state.engineRunning && !state.emergencyStopped,
+        engineRunning: state.engineRunning && !state.emergencyStopped,
+        engineStatus: getEngineLifecycleStatus(),
+        scannerTickCount: engineLifecycle.scannerTickCount,
+      });
+      return;
+    }
+
+    if (!forceRefresh && category === 'ALL' && activeScanPromise) {
+      const { payload } = await activeScanPromise;
+      res.json(payload);
       return;
     }
 
@@ -2336,15 +3081,20 @@ async function startServer() {
     }
 
     const scanPromise = (async (): Promise<MarketScanPayload> => {
+      const p = runUnifiedMarketScan({
+        category,
+        forceRefresh,
+        logAuditMode: 'NONE',
+        executeAutoTrades: false,
+      });
+      activeScanPromise = p;
       try {
-        const { payload } = await runUnifiedMarketScan({
-          category,
-          forceRefresh,
-          logAuditMode: 'NONE',
-          executeAutoTrades: false,
-        });
+        const { payload } = await p;
         return payload;
       } finally {
+        if (activeScanPromise === p) {
+          activeScanPromise = null;
+        }
         inFlightScansByCategory.delete(cacheKey);
       }
     })();
@@ -2354,12 +3104,62 @@ async function startServer() {
     res.json(payload);
   });
 
+  app.post('/api/engine/start', (_req: Request, res: Response) => {
+    if (state.emergencyStopped) {
+      res.status(409).json({
+        error: 'Cannot start continuous engine while Emergency Stop is engaged. Reset Halt first.',
+      });
+      return;
+    }
+    state.engineRunning = true;
+    setEngineLifecyclePhase(
+      'ENGINE_RUNNING',
+      'Continuous autonomous engine started by operator.'
+    );
+    scheduleContinuousScanner(0);
+    res.json({
+      ok: true,
+      engineRunning: true,
+      continuousScannerActive: true,
+      engineStatus: getEngineLifecycleStatus(),
+    });
+  });
+
+  app.post('/api/engine/stop', (_req: Request, res: Response) => {
+    state.engineRunning = false;
+    clearScannerTimer();
+    setEngineLifecyclePhase(
+      'STOPPED',
+      'Continuous autonomous engine manually stopped by operator.'
+    );
+    res.json({
+      ok: true,
+      engineRunning: false,
+      continuousScannerActive: false,
+      engineStatus: getEngineLifecycleStatus(),
+    });
+  });
+
   app.post('/api/scanner/run-cycle', async (_req: Request, res: Response) => {
-    const { payload, logs } = await runUnifiedMarketScan({
+    if (activeScanPromise) {
+      try {
+        await activeScanPromise;
+      } catch {
+        // Proceed with manual scan cycle
+      }
+    }
+    engineLifecycle.scannerTickCount++;
+    const p = runUnifiedMarketScan({
       category: 'ALL',
       forceRefresh: true,
       logAuditMode: 'ALL',
       executeAutoTrades: true,
+    });
+    activeScanPromise = p;
+    const { payload, logs } = await p.finally(() => {
+      if (activeScanPromise === p) {
+        activeScanPromise = null;
+      }
     });
 
     if (payload.count === 0 && payload.dataError) {
@@ -2379,6 +3179,7 @@ async function startServer() {
       signalsEvaluated: logs.filter((l) => l.decision !== 'WAIT').length,
       waitCount: logs.filter((l) => l.decision === 'WAIT').length,
       logs,
+      engineStatus: getEngineLifecycleStatus(),
     });
   });
 
@@ -2460,10 +3261,44 @@ async function startServer() {
     const ticket = String(req.params.ticket || '');
     if (state.bridge.status === 'CONNECTED') {
       try {
-        const result = await fetchFromBridge('/position/close', {
-          method: 'POST',
-          body: JSON.stringify({ ticket: Number(ticket) }),
-        });
+        const tracked = trackedLivePositions.get(ticket);
+        const result = await fetchFromBridge<{ closedTicket: string; closePrice: number }>(
+          '/position/close',
+          {
+            method: 'POST',
+            body: JSON.stringify({ ticket: Number(ticket) }),
+          }
+        );
+        if (tracked) {
+          const p = tracked.position;
+          const closePrice = Number.isFinite(result.closePrice) ? result.closePrice : p.currentPrice;
+          const diff =
+            p.direction === 'BUY' ? closePrice - p.openPrice : p.openPrice - closePrice;
+          const pnl = Number(
+            ((diff / tracked.tickSize) * tracked.tickValue * p.volume).toFixed(2)
+          );
+          const riskDist =
+            tracked.initialStopLoss > 0 ? Math.abs(p.openPrice - tracked.initialStopLoss) : 0;
+          trackedLivePositions.delete(ticket);
+          recordCompletedTradeAndResume({
+            ticket,
+            symbol: p.symbol,
+            direction: p.direction,
+            volume: p.volume,
+            openPrice: p.openPrice,
+            closePrice,
+            stopLoss: tracked.initialStopLoss,
+            takeProfit: p.takeProfit,
+            openTime: p.openTime,
+            closeTime: Math.floor(Date.now() / 1000),
+            profit: pnl,
+            swap: p.swap,
+            commission: p.commission,
+            rMultiple: riskDist > 0 ? Number((diff / riskDist).toFixed(2)) : 0,
+            closeReason: 'MANUAL',
+            accountMode: p.accountMode,
+          });
+        }
         res.json({ ok: true, result });
         return;
       } catch (err) {
@@ -2493,7 +3328,7 @@ async function startServer() {
     const riskDist = Math.abs(pos.openPrice - pos.initialStopLoss);
 
     state.sandboxAccount.balance = Number((state.sandboxAccount.balance + pnl).toFixed(2));
-    state.closedTrades.unshift({
+    const closed: ClosedTrade = {
       ticket: pos.ticket,
       symbol: pos.symbol,
       direction: pos.direction,
@@ -2510,8 +3345,9 @@ async function startServer() {
       rMultiple: riskDist > 0 ? Number((diff / riskDist).toFixed(2)) : 0,
       closeReason: 'MANUAL',
       accountMode: pos.accountMode,
-    });
+    };
     state.openPositions.splice(idx, 1);
+    recordCompletedTradeAndResume(closed);
     res.json({ ok: true, closedTicket: ticket, profit: pnl });
   });
 
@@ -2519,6 +3355,13 @@ async function startServer() {
     const flattenPositions = Boolean(req.body?.flattenPositions);
     state.emergencyStopped = true;
     state.autoTradeArmed = false;
+    state.engineRunning = false;
+    clearScannerTimer();
+    setEngineLifecyclePhase(
+      'BLOCKED',
+      'Emergency Stop engaged. Engine stopped and Auto-Trade disarmed.',
+      'Emergency Stop engaged — all autonomous execution halted'
+    );
 
     let flattenedCount = 0;
     if (flattenPositions) {
@@ -2529,6 +3372,30 @@ async function startServer() {
             { method: 'POST' }
           );
           flattenedCount = bridgeRes.closedPositions.length;
+          for (const ticket of bridgeRes.closedPositions) {
+            const tracked = trackedLivePositions.get(ticket);
+            if (tracked) {
+              trackedLivePositions.delete(ticket);
+              state.closedTrades.unshift({
+                ticket,
+                symbol: tracked.position.symbol,
+                direction: tracked.position.direction,
+                volume: tracked.position.volume,
+                openPrice: tracked.position.openPrice,
+                closePrice: tracked.position.currentPrice,
+                stopLoss: tracked.initialStopLoss,
+                takeProfit: tracked.position.takeProfit,
+                openTime: tracked.position.openTime,
+                closeTime: Math.floor(Date.now() / 1000),
+                profit: tracked.position.profit,
+                swap: tracked.position.swap,
+                commission: tracked.position.commission,
+                rMultiple: tracked.position.currentR,
+                closeReason: 'EMERGENCY_FLATTEN',
+                accountMode: tracked.position.accountMode,
+              });
+            }
+          }
         } catch (err) {
           res.status(500).json({
             error: err instanceof Error ? err.message : 'Emergency flatten failed on bridge',
@@ -2584,7 +3451,7 @@ async function startServer() {
       accountMode: state.requestedMode,
       direction: 'NONE',
       decision: 'EMERGENCY_STOP',
-      summary: `Emergency Stop engaged. Auto-trading disarmed.${flattenPositions ? ` Flattened ${flattenedCount} open position(s).` : ''}`,
+      summary: `Emergency Stop engaged. Auto-trading disarmed and engine stopped.${flattenPositions ? ` Flattened ${flattenedCount} open position(s).` : ''}`,
       rules: [],
       riskChecks: [],
     });
@@ -2592,13 +3459,25 @@ async function startServer() {
     res.json({
       emergencyStopped: true,
       autoTradeArmed: false,
+      engineRunning: false,
+      engineStatus: getEngineLifecycleStatus(),
       flattenedCount,
     });
   });
 
   app.post('/api/emergency-stop/reset', (_req: Request, res: Response) => {
     state.emergencyStopped = false;
-    res.json({ emergencyStopped: false });
+    setEngineLifecyclePhase(
+      state.engineRunning ? 'ENGINE_RUNNING' : 'STOPPED',
+      state.engineRunning
+        ? 'Emergency Stop reset; engine running.'
+        : 'Emergency Stop reset; press Start Engine to resume continuous scanning.'
+    );
+    res.json({
+      emergencyStopped: false,
+      engineRunning: state.engineRunning,
+      engineStatus: getEngineLifecycleStatus(),
+    });
   });
 
   app.post('/api/account/mode', async (req: Request, res: Response) => {
@@ -2620,11 +3499,21 @@ async function startServer() {
       state.requestedMode = 'DEMO';
       state.realModeConfirmed = false;
       state.autoTradeArmed = false;
+      trackedLivePositions.clear();
+      lastAuditFingerprintBySymbol.clear();
       lastContinuousScan = null;
+      setEngineLifecyclePhase(
+        state.engineRunning && !state.emergencyStopped ? 'BLOCKED' : 'STOPPED',
+        'Switched to DEMO mode; Auto-Trade disarmed until re-armed.',
+        state.engineRunning && !state.emergencyStopped
+          ? 'Auto-Trade is DISARMED (continuous scanner active; arm Auto-Trade to execute)'
+          : null
+      );
       res.json({
         requestedMode: state.requestedMode,
         realModeConfirmed: state.realModeConfirmed,
         autoTradeArmed: state.autoTradeArmed,
+        engineStatus: getEngineLifecycleStatus(),
       });
       return;
     }
@@ -2664,12 +3553,22 @@ async function startServer() {
     state.realModeConfirmed = true;
     state.allowOfflineSandbox = false;
     state.autoTradeArmed = false; // Always require explicit arming after mode switch
+    trackedLivePositions.clear();
+    lastAuditFingerprintBySymbol.clear();
     lastContinuousScan = null;
+    setEngineLifecyclePhase(
+      state.engineRunning && !state.emergencyStopped ? 'BLOCKED' : 'STOPPED',
+      'Switched to REAL mode; Auto-Trade disarmed until explicitly armed.',
+      state.engineRunning && !state.emergencyStopped
+        ? 'Auto-Trade is DISARMED (continuous scanner active; arm Auto-Trade to execute)'
+        : null
+    );
     res.json({
       requestedMode: state.requestedMode,
       realModeConfirmed: state.realModeConfirmed,
       allowOfflineSandbox: state.allowOfflineSandbox,
       autoTradeArmed: state.autoTradeArmed,
+      engineStatus: getEngineLifecycleStatus(),
     });
   });
 
@@ -2701,7 +3600,23 @@ async function startServer() {
       return;
     }
     state.autoTradeArmed = armed;
-    res.json({ autoTradeArmed: state.autoTradeArmed });
+    if (armed && state.engineRunning && !state.emergencyStopped) {
+      setEngineLifecyclePhase(
+        'CONTINUOUS_SCANNER_ACTIVE',
+        'Auto-Trade armed; continuous scanner actively processing setups.'
+      );
+      scheduleContinuousScanner(0);
+    } else if (!armed && state.engineRunning) {
+      setEngineLifecyclePhase(
+        'BLOCKED',
+        'Auto-Trade disarmed; scanner remains active without placing orders.',
+        'Auto-Trade is DISARMED (continuous scanner active; arm Auto-Trade to execute)'
+      );
+    }
+    res.json({
+      autoTradeArmed: state.autoTradeArmed,
+      engineStatus: getEngineLifecycleStatus(),
+    });
   });
 
   app.put('/api/settings/strategy', (req: Request, res: Response) => {
