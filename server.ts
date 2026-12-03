@@ -36,6 +36,7 @@ import {
   DEFAULT_RISK_CONFIG,
   DEFAULT_STRATEGY_CONFIG,
   evaluateConfluenceAtBar,
+  getRequiredConfluenceScore,
 } from './src/engine/strategy';
 import {
   computeAccountRiskMetrics,
@@ -932,8 +933,15 @@ function buildDiagnosticForSetup(params: {
   const closedBarFullUtc = formatUtcTimestamp(closedBarSec);
   const nextCloseFullUtc = formatUtcTimestamp(nextCloseSec);
   const bias = evaluation.directionalBias;
+  const reqThreshold =
+    evaluation.requiredThreshold ??
+    bias?.requiredThreshold ??
+    getRequiredConfluenceScore(state.strategy, evaluation.accountMode ?? state.requestedMode);
+  const evalDir = evaluation.evaluatedDirection ?? bias?.direction ?? 'BUY';
+  const matchScore = evaluation.matchingScore ?? bias?.score ?? evaluation.passedCount;
+  const modeLabel = evaluation.accountMode ?? state.requestedMode;
   const biasTag = bias
-    ? `Bias ${bias.direction} ${bias.score}/${bias.totalRules} (${bias.basis})`
+    ? `${evalDir} ${matchScore}/${bias.totalRules} (Req ${reqThreshold}/${bias.totalRules} ${modeLabel} · ${bias.basis})`
     : `HTF ${evaluation.snapshot.htfBias}`;
 
   // 1. Data Warning: Insufficient/incomplete market history or stale quote
@@ -962,7 +970,7 @@ function buildDiagnosticForSetup(params: {
     };
   }
 
-  // 2. Bias Only (Not Entry Eligible): Valid completed candle evaluated, 9/9 entry conditions not met
+  // 2. Bias Only (Not Entry Eligible): Valid completed candle evaluated, threshold not met
   if (evaluation.signal === 'NONE') {
     if (duplicateStatus.duplicateBlocked) {
       return {
@@ -978,12 +986,12 @@ function buildDiagnosticForSetup(params: {
     const failedSummary =
       conditionsFailed.length > 0
         ? conditionsFailed.slice(0, 3).join('; ')
-        : 'Strategy confluence conditions not satisfied';
+        : 'Directional lead / confluence threshold not satisfied';
 
     return {
       category: 'NO_VALID_SETUP',
-      label: 'Bias Only · Not Eligible',
-      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · ${biasTag} (Entry Not Eligible: ${evaluation.passedCount}/${evaluation.totalRules} strict rules met on ${closedBarFullUtc}; unmet: ${failedSummary}). Next ${tf} boundary: ${nextCloseFullUtc}.`,
+      label: `Bias Only (${matchScore}/${evaluation.totalRules} < ${reqThreshold}/${evaluation.totalRules})`,
+      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · ${biasTag} (Entry Not Eligible: ${evalDir} scored ${matchScore}/${evaluation.totalRules} vs ${modeLabel} threshold ${reqThreshold}/${evaluation.totalRules} on ${closedBarFullUtc}; unmet: ${failedSummary}). Next ${tf} boundary: ${nextCloseFullUtc}.`,
       lastClosedBarSec: closedBarSec,
       nextCandleCloseSec: nextCloseSec,
       strategyName: stratLabel,
@@ -1016,7 +1024,7 @@ function buildDiagnosticForSetup(params: {
     return {
       category: 'RISK_OR_MARGIN_REJECTION',
       label: 'Blocked: Risk / spread / margin',
-      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · ${evaluation.signal} setup on ${closedBarFullUtc} blocked by ${riskEval.rejectionReason || 'risk/margin safeguard'}. Next ${tf} boundary: ${nextCloseFullUtc}.`,
+      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · ${evaluation.signal} (${matchScore}/${evaluation.totalRules} >= ${reqThreshold}/${evaluation.totalRules} ${modeLabel}) on ${closedBarFullUtc} blocked by ${riskEval.rejectionReason || 'risk/margin safeguard'}. Next ${tf} boundary: ${nextCloseFullUtc}.`,
       lastClosedBarSec: closedBarSec,
       nextCandleCloseSec: nextCloseSec,
       strategyName: stratLabel,
@@ -1027,7 +1035,7 @@ function buildDiagnosticForSetup(params: {
     return {
       category: 'RISK_OR_MARGIN_REJECTION',
       label: 'Blocked: Emergency Stop',
-      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · Emergency Stop is engaged; ${evaluation.signal} setup on ${closedBarFullUtc} halted. Next ${tf} boundary: ${nextCloseFullUtc}.`,
+      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · Emergency Stop is engaged; ${evaluation.signal} (${matchScore}/${evaluation.totalRules}) setup on ${closedBarFullUtc} halted. Next ${tf} boundary: ${nextCloseFullUtc}.`,
       lastClosedBarSec: closedBarSec,
       nextCandleCloseSec: nextCloseSec,
       strategyName: stratLabel,
@@ -1038,8 +1046,8 @@ function buildDiagnosticForSetup(params: {
   if (!autoTradeArmed) {
     return {
       category: 'SIGNAL_READY_AUTO_DISARMED',
-      label: `${evaluation.signal}: Entry Ready (Auto Off)`,
-      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · Valid ${evaluation.signal} (9/9) confirmed on completed candle ${closedBarFullUtc} (Auto-Trade disarmed; manual execution ready). Next ${tf} boundary: ${nextCloseFullUtc}.`,
+      label: `${evaluation.signal}: Entry Ready (${matchScore}/${evaluation.totalRules} · Auto Off)`,
+      detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · Valid ${evaluation.signal} (${matchScore}/${evaluation.totalRules} >= ${reqThreshold}/${evaluation.totalRules} ${modeLabel}) confirmed on completed candle ${closedBarFullUtc} (Auto-Trade disarmed; manual execution ready). Next ${tf} boundary: ${nextCloseFullUtc}.`,
       lastClosedBarSec: closedBarSec,
       nextCandleCloseSec: nextCloseSec,
       strategyName: stratLabel,
@@ -1048,8 +1056,8 @@ function buildDiagnosticForSetup(params: {
 
   return {
     category: 'EXECUTED',
-    label: `${evaluation.signal}: Entry Executed`,
-    detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · Confirmed ${evaluation.signal} (9/9) setup executed on completed candle ${closedBarFullUtc}. Next ${tf} boundary: ${nextCloseFullUtc}.`,
+    label: `${evaluation.signal}: Entry Executed (${matchScore}/${evaluation.totalRules})`,
+    detail: `${evaluation.symbol} · ${stratLabel} · ${tf} · Confirmed ${evaluation.signal} (${matchScore}/${evaluation.totalRules} >= ${reqThreshold}/${evaluation.totalRules} ${modeLabel}) setup executed on completed candle ${closedBarFullUtc}. Next ${tf} boundary: ${nextCloseFullUtc}.`,
     lastClosedBarSec: closedBarSec,
     nextCandleCloseSec: nextCloseSec,
     strategyName: stratLabel,
@@ -1178,6 +1186,7 @@ async function evaluateSymbolSetup(
     h1Candles,
     d1Candles,
     config: state.strategy,
+    accountMode: state.requestedMode,
     nowMs: Date.now(),
   });
 
@@ -1328,7 +1337,13 @@ async function executeTradeWithGuardrails(params: {
 }): Promise<{ executed: boolean; audit: AuditTrailEntry; position?: OpenPosition }> {
   const { spec, signalEval, dataSource, openPositions, requireAiGate } = params;
   const account = await getActiveAccount();
-  const strategySignature = computeStrategySignature(state.strategy);
+  const strategySignature = computeStrategySignature(state.strategy, state.requestedMode);
+  const reqThreshold =
+    signalEval.requiredThreshold ?? getRequiredConfluenceScore(state.strategy, state.requestedMode);
+  const evalDir = signalEval.evaluatedDirection ?? signalEval.directionalBias?.direction ?? 'BUY';
+  const matchScore = signalEval.matchingScore ?? signalEval.passedCount;
+  const buyScore = signalEval.buyScore ?? signalEval.directionalBias?.buyScore ?? 0;
+  const sellScore = signalEval.sellScore ?? signalEval.directionalBias?.sellScore ?? 0;
   const conditionsPassed = signalEval.rules.filter((r) => r.passed).map((r) => r.label);
   const conditionsFailed = signalEval.rules
     .filter((r) => !r.passed)
@@ -1367,8 +1382,14 @@ async function executeTradeWithGuardrails(params: {
       closedBarTime: signalEval.snapshot.closedBarTime,
       accountMode: state.requestedMode,
       direction: 'NONE',
+      evaluatedDirection: evalDir,
+      matchingScore: matchScore,
+      buyScore,
+      sellScore,
+      requiredThreshold: reqThreshold,
+      totalRules: signalEval.totalRules,
       decision: 'REJECTED_STRATEGY',
-      summary: `Strategy confluence incomplete (${signalEval.passedCount}/${signalEval.totalRules} rules passed).`,
+      summary: `Bias-only / confluence below ${state.requestedMode} threshold (${evalDir} ${matchScore}/${signalEval.totalRules} < ${reqThreshold}/${signalEval.totalRules}).`,
       exactReason,
       diagnostic,
       conditionsPassed,
@@ -1427,6 +1448,12 @@ async function executeTradeWithGuardrails(params: {
       closedBarTime: signalEval.snapshot.closedBarTime,
       accountMode: state.requestedMode,
       direction: signalEval.signal,
+      evaluatedDirection: evalDir,
+      matchingScore: matchScore,
+      buyScore,
+      sellScore,
+      requiredThreshold: reqThreshold,
+      totalRules: signalEval.totalRules,
       decision: isModeMismatch ? 'BLOCKED_MODE_MISMATCH' : 'REJECTED_RISK',
       summary: exactReason,
       exactReason,
@@ -1463,6 +1490,12 @@ async function executeTradeWithGuardrails(params: {
         closedBarTime: signalEval.snapshot.closedBarTime,
         accountMode: state.requestedMode,
         direction: signalEval.signal,
+        evaluatedDirection: evalDir,
+        matchingScore: matchScore,
+        buyScore,
+        sellScore,
+        requiredThreshold: reqThreshold,
+        totalRules: signalEval.totalRules,
         decision: 'REJECTED_AI_VETO',
         summary: exactReason,
         exactReason,
@@ -1502,6 +1535,12 @@ async function executeTradeWithGuardrails(params: {
       closedBarTime: signalEval.snapshot.closedBarTime,
       accountMode: 'REAL',
       direction: signalEval.signal,
+      evaluatedDirection: evalDir,
+      matchingScore: matchScore,
+      buyScore,
+      sellScore,
+      requiredThreshold: reqThreshold,
+      totalRules: signalEval.totalRules,
       decision: 'BLOCKED_MODE_MISMATCH',
       summary: exactReason,
       exactReason,
@@ -1565,6 +1604,12 @@ async function executeTradeWithGuardrails(params: {
         closedBarTime: signalEval.snapshot.closedBarTime,
         accountMode: state.requestedMode,
         direction: signalEval.signal,
+        evaluatedDirection: evalDir,
+        matchingScore: matchScore,
+        buyScore,
+        sellScore,
+        requiredThreshold: reqThreshold,
+        totalRules: signalEval.totalRules,
         decision: 'EXECUTION_ERROR',
         summary: `Execution error on ${spec.symbol} ${signalEval.signal}: ${execErrMsg}`,
         exactReason: execErrMsg,
@@ -1635,7 +1680,7 @@ async function executeTradeWithGuardrails(params: {
     recentExecutions: state.recentExecutions,
   });
 
-  const summary = `${params.sourceAction} ${signalEval.signal} ${riskEval.lotSize.toFixed(2)} lots @ ${fillPrice.toFixed(spec.digits)} (Risk ${state.risk.riskPerTradePct.toFixed(2)}% = $${riskEval.riskAmountCurrency.toFixed(2)})`;
+  const summary = `${params.sourceAction} ${signalEval.signal} (${matchScore}/${signalEval.totalRules} >= ${reqThreshold}/${signalEval.totalRules} ${state.requestedMode}) ${riskEval.lotSize.toFixed(2)} lots @ ${fillPrice.toFixed(spec.digits)} (Risk ${state.risk.riskPerTradePct.toFixed(2)}% = $${riskEval.riskAmountCurrency.toFixed(2)})`;
   const audit: AuditTrailEntry = {
     id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     timestamp: executedAtMs,
@@ -1648,12 +1693,18 @@ async function executeTradeWithGuardrails(params: {
     closedBarTime: signalEval.snapshot.closedBarTime,
     accountMode: state.requestedMode,
     direction: signalEval.signal,
+    evaluatedDirection: evalDir,
+    matchingScore: matchScore,
+    buyScore,
+    sellScore,
+    requiredThreshold: reqThreshold,
+    totalRules: signalEval.totalRules,
     decision: 'EXECUTED',
     summary,
     exactReason: `${summary} · ${postDuplicateStatus.reason}`,
     diagnostic: {
       category: 'EXECUTED',
-      label: `${signalEval.signal}: Executed`,
+      label: `${signalEval.signal}: Executed (${matchScore}/${signalEval.totalRules})`,
       detail: `${summary} · Strategy ${strategySignature} · ${signalEval.timeframe} closed ${formatUtcTimestamp(signalEval.snapshot.closedBarTime)}`,
       lastClosedBarSec: signalEval.snapshot.closedBarTime,
       nextCandleCloseSec: getNextCandleCloseTime(signalEval.timeframe),
@@ -1920,7 +1971,7 @@ async function startServer() {
         category === 'ALL'
           ? universe.specs
           : universe.specs.filter((s) => s.category === category);
-      const strategySignature = computeStrategySignature(state.strategy);
+      const strategySignature = computeStrategySignature(state.strategy, state.requestedMode);
 
       const settled = await mapInBatches(filtered, 2, async (spec) => {
         const { evaluation, execCandles } = await evaluateSymbolSetup(
@@ -2101,6 +2152,12 @@ async function startServer() {
                 closedBarTime: evaluation.snapshot.closedBarTime,
                 accountMode: state.requestedMode,
                 direction: evaluation.signal,
+                evaluatedDirection: evaluation.evaluatedDirection ?? evaluation.directionalBias?.direction,
+                matchingScore: evaluation.matchingScore ?? evaluation.passedCount,
+                buyScore: evaluation.buyScore ?? evaluation.directionalBias?.buyScore,
+                sellScore: evaluation.sellScore ?? evaluation.directionalBias?.sellScore,
+                requiredThreshold: evaluation.requiredThreshold ?? getRequiredConfluenceScore(state.strategy, state.requestedMode),
+                totalRules: evaluation.totalRules,
                 decision,
                 summary: `${diagnostic.label}: ${diagnostic.detail}`,
                 exactReason: diagnostic.detail,
@@ -2563,6 +2620,7 @@ async function startServer() {
       state.requestedMode = 'DEMO';
       state.realModeConfirmed = false;
       state.autoTradeArmed = false;
+      lastContinuousScan = null;
       res.json({
         requestedMode: state.requestedMode,
         realModeConfirmed: state.realModeConfirmed,
@@ -2606,6 +2664,7 @@ async function startServer() {
     state.realModeConfirmed = true;
     state.allowOfflineSandbox = false;
     state.autoTradeArmed = false; // Always require explicit arming after mode switch
+    lastContinuousScan = null;
     res.json({
       requestedMode: state.requestedMode,
       realModeConfirmed: state.realModeConfirmed,
@@ -2681,6 +2740,8 @@ async function startServer() {
       trailingStepR: Math.max(0.2, Math.min(2.0, Number(body.trailingStepR) || state.strategy.trailingStepR)),
       enableAiConfirmation: body.enableAiConfirmation !== undefined ? Boolean(body.enableAiConfirmation) : state.strategy.enableAiConfirmation,
       aiConfidenceMin: Math.max(0.5, Math.min(0.95, Number(body.aiConfidenceMin) || state.strategy.aiConfidenceMin)),
+      demoMinConfluenceScore: Math.max(5, Math.min(9, Math.round(Number(body.demoMinConfluenceScore) || state.strategy.demoMinConfluenceScore))),
+      realMinConfluenceScore: Math.max(6, Math.min(9, Math.round(Number(body.realMinConfluenceScore) || state.strategy.realMinConfluenceScore))),
     };
     candleSeriesCache.clear();
     evaluatedClosedBarByKey.clear();
@@ -2909,6 +2970,7 @@ async function startServer() {
       strategy: { ...state.strategy, executionTimeframe: cfg.timeframe },
       risk: state.risk,
       config: cfg,
+      accountMode: state.requestedMode,
       dataSourceLabel,
     });
 

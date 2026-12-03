@@ -1,4 +1,5 @@
 import {
+  AccountMode,
   BacktestConfig,
   BacktestResult,
   BacktestTrade,
@@ -119,10 +120,12 @@ export function runBacktest(params: {
   strategy: StrategyConfig;
   risk: RiskConfig;
   config: BacktestConfig;
+  accountMode?: AccountMode;
   dataSourceLabel: string;
 }): BacktestResult {
   const { spec, execCandles, htfCandles, h1Candles, d1Candles, strategy, risk, config, dataSourceLabel } =
     params;
+  const accountMode: AccountMode = params.accountMode ?? 'DEMO';
 
   const closedBars = execCandles.filter((c) => c.isClosed);
   const warmup = Math.max(strategy.emaMacroPeriod, strategy.smaConfirmPeriod, 60);
@@ -294,6 +297,7 @@ export function runBacktest(params: {
         h1Candles,
         d1Candles,
         config: strategy,
+        accountMode,
         nowMs: bar.time * 1000,
       });
 

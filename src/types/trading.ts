@@ -68,6 +68,8 @@ export interface StrategyConfig {
   trailingStepR: number;
   enableAiConfirmation: boolean;
   aiConfidenceMin: number;
+  demoMinConfluenceScore: number; // Default 5/9 for DEMO testing
+  realMinConfluenceScore: number; // Default 6/9 for REAL execution
 }
 
 export interface RiskConfig {
@@ -181,6 +183,7 @@ export interface DirectionalBiasSummary {
   buyScore: number;
   sellScore: number;
   totalRules: number;
+  requiredThreshold?: number;
   entryEligible: boolean;
   basis: string;
 }
@@ -189,10 +192,16 @@ export interface SignalEvaluation {
   symbol: string;
   timeframe: Timeframe;
   contextTimeframe: Timeframe;
+  accountMode?: AccountMode;
   evaluatedAtMs: number;
   signal: TradeDirection | 'NONE';
+  evaluatedDirection?: TradeDirection;
   passedCount: number;
   totalRules: number;
+  requiredThreshold?: number;
+  buyScore?: number;
+  sellScore?: number;
+  matchingScore?: number;
   rules: ConfluenceRuleResult[];
   entryPrice: number | null;
   stopLoss: number | null;
@@ -273,6 +282,12 @@ export interface AuditTrailEntry {
   closedBarTime?: number;
   accountMode: AccountMode;
   direction: TradeDirection | 'NONE';
+  evaluatedDirection?: TradeDirection;
+  matchingScore?: number;
+  buyScore?: number;
+  sellScore?: number;
+  requiredThreshold?: number;
+  totalRules?: number;
   decision:
     | 'EXECUTED'
     | 'SIGNAL_READY'

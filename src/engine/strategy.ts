@@ -1,8 +1,10 @@
 import {
+  AccountMode,
   Candle,
   ConfluenceRuleResult,
   ExnessSymbolSpec,
   IndicatorSnapshot,
+  PivotLevels,
   RiskConfig,
   SignalEvaluation,
   StrategyConfig,
@@ -49,6 +51,8 @@ export const DEFAULT_STRATEGY_CONFIG: StrategyConfig = {
   trailingStepR: 0.5,
   enableAiConfirmation: false,
   aiConfidenceMin: 0.65,
+  demoMinConfluenceScore: 5,
+  realMinConfluenceScore: 6,
 };
 
 export const DEFAULT_RISK_CONFIG: RiskConfig = {
@@ -64,9 +68,132 @@ export const DEFAULT_RISK_CONFIG: RiskConfig = {
   pauseOnConnectionLoss: true,
 };
 
+export function getRequiredConfluenceScore(
+  config: StrategyConfig,
+  accountMode: AccountMode = 'DEMO'
+): number {
+  if (accountMode === 'REAL') {
+    const rawReal = Number(
+      config.realMinConfluenceScore ?? DEFAULT_STRATEGY_CONFIG.realMinConfluenceScore
+    );
+    const bounded = Number.isFinite(rawReal) ? Math.round(rawReal) : 6;
+    return Math.max(6, Math.min(9, bounded));
+  }
+  const rawDemo = Number(
+    config.demoMinConfluenceScore ?? DEFAULT_STRATEGY_CONFIG.demoMinConfluenceScore
+  );
+  const bounded = Number.isFinite(rawDemo) ? Math.round(rawDemo) : 5;
+  return Math.max(5, Math.min(9, bounded));
+}
+
 function roundToDigits(value: number, digits: number): number {
   const factor = Math.pow(10, digits);
   return Math.round(value * factor) / factor;
+}
+
+export interface PivotRoomAnalysis {
+  targetLabel: 'R1' | 'R2' | 'R3' | 'Above R3' | 'S1' | 'S2' | 'S3' | 'Below S3';
+  targetPrice: number;
+  roomR: number | null;
+  ppAligned: boolean;
+  roomOk: boolean;
+  passed: boolean;
+  actualText: string;
+}
+
+export function evaluatePivotRoomForDirection(params: {
+  direction: TradeDirection;
+  barClose: number;
+  entryPrice: number;
+  stopLoss: number;
+  pivots: PivotLevels;
+  minPivotRoomR: number;
+  digits: number;
+}): PivotRoomAnalysis {
+  const { direction, barClose, entryPrice, stopLoss, pivots, minPivotRoomR, digits } = params;
+  const ppCmp = barClose >= pivots.pp ? '>=' : '<';
+
+  if (direction === 'BUY') {
+    const riskDist = Math.max(0, entryPrice - stopLoss);
+    const ppAligned = barClose >= pivots.pp || barClose >= pivots.s1;
+    let targetLabel: PivotRoomAnalysis['targetLabel'];
+    let targetPrice: number;
+    let roomR: number | null;
+    let roomOk: boolean;
+
+    if (entryPrice < pivots.r1) {
+      targetLabel = 'R1';
+      targetPrice = pivots.r1;
+      roomR = riskDist > 0 ? (targetPrice - entryPrice) / riskDist : 0;
+      roomOk = roomR >= minPivotRoomR;
+    } else if (entryPrice < pivots.r2) {
+      targetLabel = 'R2';
+      targetPrice = pivots.r2;
+      roomR = riskDist > 0 ? (targetPrice - entryPrice) / riskDist : 0;
+      roomOk = roomR >= minPivotRoomR;
+    } else if (entryPrice <= pivots.r3) {
+      targetLabel = 'R3';
+      targetPrice = pivots.r3;
+      roomR = riskDist > 0 ? (targetPrice - entryPrice) / riskDist : 0;
+      roomOk = roomR >= minPivotRoomR;
+    } else {
+      targetLabel = 'Above R3';
+      targetPrice = pivots.r3;
+      roomR = null;
+      roomOk = true;
+    }
+
+    const roomText = roomR !== null ? `Room=${roomR.toFixed(2)}R` : 'Open Room (Cleared R1-R3)';
+    return {
+      targetLabel,
+      targetPrice,
+      roomR,
+      ppAligned,
+      roomOk,
+      passed: ppAligned && roomOk,
+      actualText: `Close ${barClose.toFixed(digits)} ${ppCmp} PP ${pivots.pp.toFixed(digits)} · ${targetLabel} (${targetPrice.toFixed(digits)}) · ${roomText}`,
+    };
+  }
+
+  const riskDist = Math.max(0, stopLoss - entryPrice);
+  const ppAligned = barClose <= pivots.pp || barClose <= pivots.r1;
+  let targetLabel: PivotRoomAnalysis['targetLabel'];
+  let targetPrice: number;
+  let roomR: number | null;
+  let roomOk: boolean;
+
+  if (entryPrice > pivots.s1) {
+    targetLabel = 'S1';
+    targetPrice = pivots.s1;
+    roomR = riskDist > 0 ? (entryPrice - targetPrice) / riskDist : 0;
+    roomOk = roomR >= minPivotRoomR;
+  } else if (entryPrice > pivots.s2) {
+    targetLabel = 'S2';
+    targetPrice = pivots.s2;
+    roomR = riskDist > 0 ? (entryPrice - targetPrice) / riskDist : 0;
+    roomOk = roomR >= minPivotRoomR;
+  } else if (entryPrice >= pivots.s3) {
+    targetLabel = 'S3';
+    targetPrice = pivots.s3;
+    roomR = riskDist > 0 ? (entryPrice - targetPrice) / riskDist : 0;
+    roomOk = roomR >= minPivotRoomR;
+  } else {
+    targetLabel = 'Below S3';
+    targetPrice = pivots.s3;
+    roomR = null;
+    roomOk = true;
+  }
+
+  const roomText = roomR !== null ? `Room=${roomR.toFixed(2)}R` : 'Open Room (Cleared S1-S3)';
+  return {
+    targetLabel,
+    targetPrice,
+    roomR,
+    ppAligned,
+    roomOk,
+    passed: ppAligned && roomOk,
+    actualText: `Close ${barClose.toFixed(digits)} ${ppCmp} PP ${pivots.pp.toFixed(digits)} · ${targetLabel} (${targetPrice.toFixed(digits)}) · ${roomText}`,
+  };
 }
 
 /**
@@ -80,9 +207,12 @@ export function evaluateConfluenceAtBar(params: {
   h1Candles: Candle[];
   d1Candles: Candle[];
   config: StrategyConfig;
+  accountMode?: AccountMode;
   nowMs?: number;
 }): SignalEvaluation {
   const { spec, execCandles, evalIdx, htfCandles, h1Candles, d1Candles, config } = params;
+  const accountMode: AccountMode = params.accountMode ?? 'DEMO';
+  const requiredThreshold = getRequiredConfluenceScore(config, accountMode);
   const nowMs = params.nowMs ?? Date.now();
   const closedExec = execCandles.slice(0, evalIdx + 1).filter((c) => c.isClosed);
   const requiredClosedBars = Math.max(config.emaSlowPeriod, config.smaConfirmPeriod) + 1;
@@ -135,10 +265,16 @@ export function evaluateConfluenceAtBar(params: {
       symbol: spec.symbol,
       timeframe: config.executionTimeframe,
       contextTimeframe: config.contextTimeframe,
+      accountMode,
       evaluatedAtMs: nowMs,
       signal: 'NONE',
+      evaluatedDirection: 'BUY',
       passedCount: 0,
       totalRules: 9,
+      requiredThreshold,
+      buyScore: 0,
+      sellScore: 0,
+      matchingScore: 0,
       rules: [
         {
           id: 'CLOSED_CANDLE',
@@ -170,6 +306,7 @@ export function evaluateConfluenceAtBar(params: {
         buyScore: 0,
         sellScore: 0,
         totalRules: 9,
+        requiredThreshold,
         entryEligible: false,
         basis: 'Data warning: 0 closed bars available',
       },
@@ -177,6 +314,7 @@ export function evaluateConfluenceAtBar(params: {
   }
 
   const bar = closedExec[closedExec.length - 1];
+  const prevBar = closedExec[closedExec.length - 2];
   const closes = closedExec.map((c) => c.close);
 
   const emaFastSeries = computeEMA(closes, config.emaFastPeriod);
@@ -261,47 +399,49 @@ export function evaluateConfluenceAtBar(params: {
     engulfing,
   };
 
-  // Determine candidate direction from primary trigger (closed engulfing candle)
-  let candidateDir: TradeDirection | null = null;
-  if (engulfing.type === 'BULLISH_ENGULFING') candidateDir = 'BUY';
-  else if (engulfing.type === 'BEARISH_ENGULFING') candidateDir = 'SELL';
+  // Evaluate structural Entry/SL/TP geometry independently for BUY and SELL
+  const buffer = atr * config.slAtrBufferMultiplier;
+  const minStopDist = spec.point * Math.max(10, spec.stopsLevel);
+  const activePivots = config.pivotSource === 'HOURLY_PRIOR_BAR' ? hourlyPivots : dailyPivots;
 
-  const rules: ConfluenceRuleResult[] = [];
+  const computeGeometry = (dir: TradeDirection) => {
+    if (dir === 'BUY') {
+      const entry = roundToDigits(spec.ask > 0 ? spec.ask : bar.close, spec.digits);
+      const structuralLow = engulfing.type === 'BULLISH_ENGULFING'
+        ? Math.min(engulfing.barLow, prevBar?.low ?? engulfing.barLow)
+        : Math.min(bar.low, prevBar?.low ?? bar.low);
+      const rawSl = roundToDigits(structuralLow - buffer, spec.digits);
+      const riskDist = Math.max(entry - rawSl, minStopDist);
+      const sl = roundToDigits(entry - riskDist, spec.digits);
+      const tp = roundToDigits(entry + riskDist * config.targetRiskReward, spec.digits);
+      return {
+        entryPrice: entry,
+        stopLoss: sl,
+        takeProfit: tp,
+        stopDistancePoints: Math.round(riskDist / spec.point),
+      };
+    }
+    const entry = roundToDigits(spec.bid > 0 ? spec.bid : bar.close, spec.digits);
+    const structuralHigh = engulfing.type === 'BEARISH_ENGULFING'
+      ? Math.max(engulfing.barHigh, prevBar?.high ?? engulfing.barHigh)
+      : Math.max(bar.high, prevBar?.high ?? bar.high);
+    const rawSl = roundToDigits(structuralHigh + buffer, spec.digits);
+    const riskDist = Math.max(rawSl - entry, minStopDist);
+    const sl = roundToDigits(entry + riskDist, spec.digits);
+    const tp = roundToDigits(entry - riskDist * config.targetRiskReward, spec.digits);
+    return {
+      entryPrice: entry,
+      stopLoss: sl,
+      takeProfit: tp,
+      stopDistancePoints: Math.round(riskDist / spec.point),
+    };
+  };
 
-  // Rule 1: Closed-Candle Confirmation
-  rules.push({
-    id: 'CLOSED_CANDLE',
-    label: 'Closed-Candle Confirmation',
-    category: 'PATTERN',
-    passed: bar.isClosed === true && lastIdx >= Math.max(config.emaSlowPeriod, config.smaConfirmPeriod),
-    required: 'Bar closed & indicator warm-up complete',
-    actual: bar.isClosed ? `Closed bar @ ${new Date(bar.time * 1000).toISOString().slice(11, 16)} UTC` : 'Unclosed forming bar',
-    detail: 'Evaluates only finalized candle closes to eliminate intra-bar repainting.',
-  });
+  const buyGeom = computeGeometry('BUY');
+  const sellGeom = computeGeometry('SELL');
 
-  // Rule 2: Engulfing Candle Pattern
-  rules.push({
-    id: 'ENGULFING_PATTERN',
-    label: 'Bullish / Bearish Engulfing Pattern',
-    category: 'PATTERN',
-    passed: engulfing.type !== 'NONE' && engulfing.bodyEngulfed,
-    required: 'Engulfing body reversing prior closed bar',
-    actual: engulfing.type === 'NONE' ? 'No engulfing on closed bar' : engulfing.type.replace('_', ' '),
-    detail: 'Current closed candle body must completely engulf the prior closed candle body.',
-  });
-
-  // Rule 3: Volume > Each of Prior 5 Completed Candles
-  rules.push({
-    id: 'ENGULFING_VOLUME_5',
-    label: `Volume > Prior ${config.engulfingVolumeLookback} Completed Candles`,
-    category: 'PATTERN',
-    passed: engulfing.type !== 'NONE' && engulfing.volumeExceedsAllFive,
-    required: `Vol > max(${engulfing.priorFiveVolumes.join(', ') || 'N/A'}) = ${engulfing.maxPriorFiveVolume}`,
-    actual: `Vol = ${engulfing.candleVolume}`,
-    detail: `Engulfing tick volume must strictly exceed each of the prior ${config.engulfingVolumeLookback} closed candles.`,
-  });
-
-  // Rule 4: EMA Trend Filter
+  const closedGateOk =
+    bar.isClosed === true && lastIdx >= Math.max(config.emaSlowPeriod, config.smaConfirmPeriod);
   const emaBull =
     Number.isFinite(emaFast) &&
     Number.isFinite(emaSlow) &&
@@ -315,176 +455,177 @@ export function evaluateConfluenceAtBar(params: {
     bar.close < emaFast &&
     (!config.requireEmaSlope || emaFast < emaFastPrev);
 
-  const emaAligned =
-    candidateDir === 'BUY' ? emaBull : candidateDir === 'SELL' ? emaBear : emaBull || emaBear;
-
-  rules.push({
-    id: 'EMA_TREND_FILTER',
-    label: `EMA (${config.emaFastPeriod}/${config.emaSlowPeriod}) Trend Filter`,
-    category: 'TREND',
-    passed: candidateDir !== null && emaAligned,
-    required:
-      candidateDir === 'SELL'
-        ? `EMA${config.emaFastPeriod} < EMA${config.emaSlowPeriod}, Price < EMA${config.emaFastPeriod}`
-        : `EMA${config.emaFastPeriod} > EMA${config.emaSlowPeriod}, Price > EMA${config.emaFastPeriod}`,
-    actual: Number.isFinite(emaFast)
-      ? `EMA${config.emaFastPeriod}=${emaFast.toFixed(spec.digits)} / EMA${config.emaSlowPeriod}=${emaSlow.toFixed(spec.digits)}`
-      : 'Warming up',
-    detail: 'Confirms directional trend alignment and slope on the execution timeframe.',
-  });
-
-  // Rule 5: SMA Trend Confirmation
   const smaBull = Number.isFinite(smaConfirm) && bar.close > smaConfirm && emaFast > smaConfirm;
   const smaBear = Number.isFinite(smaConfirm) && bar.close < smaConfirm && emaFast < smaConfirm;
-  const smaAligned =
-    candidateDir === 'BUY' ? smaBull : candidateDir === 'SELL' ? smaBear : smaBull || smaBear;
 
-  rules.push({
-    id: 'SMA_CONFIRMATION',
-    label: `SMA (${config.smaConfirmPeriod}) Trend Confirmation`,
-    category: 'TREND',
-    passed: candidateDir !== null && smaAligned,
-    required:
-      candidateDir === 'SELL'
-        ? `Close & EMA${config.emaFastPeriod} < SMA${config.smaConfirmPeriod}`
-        : `Close & EMA${config.emaFastPeriod} > SMA${config.smaConfirmPeriod}`,
-    actual: Number.isFinite(smaConfirm) ? `SMA=${smaConfirm.toFixed(spec.digits)}, Close=${bar.close.toFixed(spec.digits)}` : 'Warming up',
-    detail: 'Macro simple moving average acts as dynamic institutional baseline filter.',
-  });
-
-  // Rule 6: Multi-Timeframe Context
-  const htfAligned =
-    candidateDir === 'BUY'
-      ? htfBias === 'BULLISH'
-      : candidateDir === 'SELL'
-        ? htfBias === 'BEARISH'
-        : htfBias !== 'NEUTRAL';
-
-  rules.push({
-    id: 'HTF_CONTEXT',
-    label: `HTF (${config.contextTimeframe}) Structural Context`,
-    category: 'TREND',
-    passed: candidateDir !== null && htfAligned,
-    required: candidateDir === 'SELL' ? `${config.contextTimeframe} BEARISH` : `${config.contextTimeframe} BULLISH`,
-    actual: `${config.contextTimeframe} ${htfBias}`,
-    detail: 'Prevents counter-trend execution against higher-timeframe EMA/SMA structure.',
-  });
-
-  // Rule 7: Candle-Body Momentum
   const momentumBull = bodyMomentum.netRatio >= config.bodyMomentumThreshold;
   const momentumBear = bodyMomentum.netRatio <= -config.bodyMomentumThreshold;
-  const momentumPassed =
-    candidateDir === 'BUY'
-      ? momentumBull
-      : candidateDir === 'SELL'
-        ? momentumBear
-        : momentumBull || momentumBear;
-
-  rules.push({
-    id: 'BODY_MOMENTUM',
-    label: `Candle-Body Momentum (${config.bodyMomentumLookback} bars)`,
-    category: 'MOMENTUM',
-    passed: candidateDir !== null && momentumPassed,
-    required:
-      candidateDir === 'SELL'
-        ? `Net ratio <= -${config.bodyMomentumThreshold.toFixed(2)}`
-        : `Net ratio >= +${config.bodyMomentumThreshold.toFixed(2)}`,
-    actual: `Net ${bodyMomentum.netRatio >= 0 ? '+' : ''}${bodyMomentum.netRatio.toFixed(2)} (${bodyMomentum.bullSharePct.toFixed(0)}% bull)`,
-    detail: 'Measures cumulative bullish vs bearish candle body expansion over recent closed bars.',
-  });
-
-  // Entry, SL, TP calculations (structural engulfing invalidation + ATR buffer)
-  const buffer = atr * config.slAtrBufferMultiplier;
-  let entryPrice: number | null = null;
-  let stopLoss: number | null = null;
-  let takeProfit: number | null = null;
-  let stopDistancePoints: number | null = null;
-
-  if (candidateDir === 'BUY') {
-    entryPrice = roundToDigits(spec.ask > 0 ? spec.ask : bar.close, spec.digits);
-    const rawSl = Math.min(engulfing.barLow, closedExec[lastIdx - 1]?.low ?? engulfing.barLow) - buffer;
-    stopLoss = roundToDigits(rawSl, spec.digits);
-    const riskDist = Math.max(entryPrice - stopLoss, spec.point * Math.max(10, spec.stopsLevel));
-    stopLoss = roundToDigits(entryPrice - riskDist, spec.digits);
-    takeProfit = roundToDigits(entryPrice + riskDist * config.targetRiskReward, spec.digits);
-    stopDistancePoints = Math.round(riskDist / spec.point);
-  } else if (candidateDir === 'SELL') {
-    entryPrice = roundToDigits(spec.bid > 0 ? spec.bid : bar.close, spec.digits);
-    const rawSl = Math.max(engulfing.barHigh, closedExec[lastIdx - 1]?.high ?? engulfing.barHigh) + buffer;
-    stopLoss = roundToDigits(rawSl, spec.digits);
-    const riskDist = Math.max(stopLoss - entryPrice, spec.point * Math.max(10, spec.stopsLevel));
-    stopLoss = roundToDigits(entryPrice + riskDist, spec.digits);
-    takeProfit = roundToDigits(entryPrice - riskDist * config.targetRiskReward, spec.digits);
-    stopDistancePoints = Math.round(riskDist / spec.point);
-  }
-
-  // Rule 8: Pivot Point Room & Positioning
-  const activePivots = config.pivotSource === 'HOURLY_PRIOR_BAR' ? hourlyPivots : dailyPivots;
-  let pivotPassed = false;
-  let pivotActual = `PP=${activePivots.pp.toFixed(spec.digits)}`;
-  let pivotRequired = `Room >= ${config.minPivotRoomR}R & aligned vs PP`;
-
-  if (candidateDir === 'BUY' && entryPrice !== null && stopLoss !== null) {
-    const riskDist = entryPrice - stopLoss;
-    const nextRes = [activePivots.r1, activePivots.r2, activePivots.r3].find((lvl) => lvl > entryPrice!) ?? activePivots.r3;
-    const roomR = riskDist > 0 ? (nextRes - entryPrice) / riskDist : 0;
-    const aboveOrReclaimingPp = bar.close >= activePivots.pp || bar.close >= activePivots.s1;
-    pivotPassed = aboveOrReclaimingPp && roomR >= config.minPivotRoomR;
-    pivotActual = `Close vs PP=${activePivots.pp.toFixed(spec.digits)} · Room=${roomR.toFixed(2)}R`;
-  } else if (candidateDir === 'SELL' && entryPrice !== null && stopLoss !== null) {
-    const riskDist = stopLoss - entryPrice;
-    const nextSup = [activePivots.s1, activePivots.s2, activePivots.s3].find((lvl) => lvl < entryPrice!) ?? activePivots.s3;
-    const roomR = riskDist > 0 ? (entryPrice - nextSup) / riskDist : 0;
-    const belowOrRejectingPp = bar.close <= activePivots.pp || bar.close <= activePivots.r1;
-    pivotPassed = belowOrRejectingPp && roomR >= config.minPivotRoomR;
-    pivotActual = `Close vs PP=${activePivots.pp.toFixed(spec.digits)} · Room=${roomR.toFixed(2)}R`;
-  }
-
-  rules.push({
-    id: 'PIVOT_STRUCTURE',
-    label: config.pivotSource === 'HOURLY_PRIOR_BAR' ? 'Hourly Pivot Point Structure' : 'Daily Pivot Point Structure',
-    category: 'STRUCTURE',
-    passed: candidateDir !== null && pivotPassed,
-    required: pivotRequired,
-    actual: pivotActual,
-    detail: 'Verifies price clears pivot structure with sufficient room before major R1/S1 opposition.',
-  });
-
-  // Rule 9: Daily Range Box & Average Daily Range (ADR) Exhaustion Filter
   const adrNotExhausted = adrConsumedPct <= config.maxAdrConsumedPct;
-  const rangeBoxOk = !config.requireDailyRangePositionFilter
-    ? true
-    : candidateDir === 'BUY'
-      ? dailyRangeBox.positionPct <= 88
-      : candidateDir === 'SELL'
-        ? dailyRangeBox.positionPct >= 12
-        : true;
 
-  rules.push({
-    id: 'DAILY_BOX_ADR',
-    label: `Daily Range Box & ADR (${config.adrPeriod}D) Exhaustion`,
-    category: 'STRUCTURE',
-    passed: candidateDir !== null && adrNotExhausted && rangeBoxOk,
-    required: `ADR <= ${config.maxAdrConsumedPct}% & non-extreme Daily Box`,
-    actual: `ADR ${adrConsumedPct.toFixed(1)}% · Box Pos ${dailyRangeBox.positionPct.toFixed(0)}%`,
-    detail: 'Blocks entries into exhausted daily ranges where upside/downside ADR expansion is depleted.',
+  const buyPivot = evaluatePivotRoomForDirection({
+    direction: 'BUY',
+    barClose: bar.close,
+    entryPrice: buyGeom.entryPrice,
+    stopLoss: buyGeom.stopLoss,
+    pivots: activePivots,
+    minPivotRoomR: config.minPivotRoomR,
+    digits: spec.digits,
+  });
+  const sellPivot = evaluatePivotRoomForDirection({
+    direction: 'SELL',
+    barClose: bar.close,
+    entryPrice: sellGeom.entryPrice,
+    stopLoss: sellGeom.stopLoss,
+    pivots: activePivots,
+    minPivotRoomR: config.minPivotRoomR,
+    digits: spec.digits,
   });
 
-  const passedCount = rules.filter((r) => r.passed).length;
-  const allPassed = candidateDir !== null && rules.every((r) => r.passed);
+  const buildRulesForDirection = (dir: TradeDirection): ConfluenceRuleResult[] => {
+    const isBuy = dir === 'BUY';
+    const expectedEngulf = isBuy ? 'BULLISH_ENGULFING' : 'BEARISH_ENGULFING';
+    const engulfPassed = engulfing.type === expectedEngulf && engulfing.bodyEngulfed;
+    const volumePassed = engulfing.type === expectedEngulf && engulfing.volumeExceedsAllFive;
+    const emaPassed = isBuy ? emaBull : emaBear;
+    const smaPassed = isBuy ? smaBull : smaBear;
+    const htfPassed = isBuy ? htfBias === 'BULLISH' : htfBias === 'BEARISH';
+    const momentumPassed = isBuy ? momentumBull : momentumBear;
+    const pivotAnalysis = isBuy ? buyPivot : sellPivot;
+    const rangeBoxOk = !config.requireDailyRangePositionFilter
+      ? true
+      : isBuy
+        ? dailyRangeBox.positionPct <= 88
+        : dailyRangeBox.positionPct >= 12;
 
-  const invalidationSummary =
-    candidateDir === 'BUY' && stopLoss !== null
-      ? `Invalidated on close below engulfing low / SL ${stopLoss.toFixed(spec.digits)} or bearish EMA${config.emaFastPeriod}/${config.emaSlowPeriod} cross.`
-      : candidateDir === 'SELL' && stopLoss !== null
-        ? `Invalidated on close above engulfing high / SL ${stopLoss.toFixed(spec.digits)} or bullish EMA${config.emaFastPeriod}/${config.emaSlowPeriod} cross.`
-        : 'Awaiting volume-confirmed engulfing candle aligned with EMA/SMA/HTF trend.';
+    return [
+      {
+        id: 'CLOSED_CANDLE',
+        label: 'Closed-Candle Confirmation',
+        category: 'PATTERN',
+        passed: closedGateOk,
+        required: 'Bar closed & indicator warm-up complete',
+        actual: bar.isClosed
+          ? `Closed bar @ ${new Date(bar.time * 1000).toISOString().slice(11, 16)} UTC`
+          : 'Unclosed forming bar',
+        detail: 'Evaluates only finalized candle closes to eliminate intra-bar repainting.',
+      },
+      {
+        id: 'ENGULFING_PATTERN',
+        label: isBuy ? 'Bullish Engulfing Pattern' : 'Bearish Engulfing Pattern',
+        category: 'PATTERN',
+        passed: engulfPassed,
+        required: isBuy ? 'Bullish engulfing body reversing prior bar' : 'Bearish engulfing body reversing prior bar',
+        actual: engulfing.type === 'NONE' ? 'No engulfing on closed bar' : engulfing.type.replace('_', ' '),
+        detail: 'Current closed candle body must completely engulf the prior closed candle body.',
+      },
+      {
+        id: 'ENGULFING_VOLUME_5',
+        label: `Volume > Prior ${config.engulfingVolumeLookback} Completed Candles`,
+        category: 'PATTERN',
+        passed: volumePassed,
+        required: `${isBuy ? 'Bullish' : 'Bearish'} engulfing Vol > max(${engulfing.priorFiveVolumes.join(', ') || 'N/A'}) = ${engulfing.maxPriorFiveVolume}`,
+        actual: `Vol = ${engulfing.candleVolume}${engulfing.type === expectedEngulf ? '' : ` (${engulfing.type === 'NONE' ? 'no engulfing' : engulfing.type.replace('_', ' ')})`}`,
+        detail: `Engulfing tick volume must strictly exceed each of the prior ${config.engulfingVolumeLookback} closed candles in the ${dir} direction.`,
+      },
+      {
+        id: 'EMA_TREND_FILTER',
+        label: `EMA (${config.emaFastPeriod}/${config.emaSlowPeriod}) Trend Filter (${dir})`,
+        category: 'TREND',
+        passed: emaPassed,
+        required: isBuy
+          ? `EMA${config.emaFastPeriod} > EMA${config.emaSlowPeriod}, Price > EMA${config.emaFastPeriod}`
+          : `EMA${config.emaFastPeriod} < EMA${config.emaSlowPeriod}, Price < EMA${config.emaFastPeriod}`,
+        actual: Number.isFinite(emaFast)
+          ? `EMA${config.emaFastPeriod}=${emaFast.toFixed(spec.digits)} / EMA${config.emaSlowPeriod}=${emaSlow.toFixed(spec.digits)}`
+          : 'Warming up',
+        detail: 'Confirms directional trend alignment and slope on the execution timeframe.',
+      },
+      {
+        id: 'SMA_CONFIRMATION',
+        label: `SMA (${config.smaConfirmPeriod}) Trend Confirmation (${dir})`,
+        category: 'TREND',
+        passed: smaPassed,
+        required: isBuy
+          ? `Close & EMA${config.emaFastPeriod} > SMA${config.smaConfirmPeriod}`
+          : `Close & EMA${config.emaFastPeriod} < SMA${config.smaConfirmPeriod}`,
+        actual: Number.isFinite(smaConfirm)
+          ? `SMA=${smaConfirm.toFixed(spec.digits)}, Close=${bar.close.toFixed(spec.digits)}`
+          : 'Warming up',
+        detail: 'Macro simple moving average acts as dynamic institutional baseline filter.',
+      },
+      {
+        id: 'HTF_CONTEXT',
+        label: `HTF (${config.contextTimeframe}) Structural Context (${dir})`,
+        category: 'TREND',
+        passed: htfPassed,
+        required: isBuy ? `${config.contextTimeframe} BULLISH` : `${config.contextTimeframe} BEARISH`,
+        actual: `${config.contextTimeframe} ${htfBias}`,
+        detail: 'Prevents counter-trend execution against higher-timeframe EMA/SMA structure.',
+      },
+      {
+        id: 'BODY_MOMENTUM',
+        label: `Candle-Body Momentum (${config.bodyMomentumLookback} bars · ${dir})`,
+        category: 'MOMENTUM',
+        passed: momentumPassed,
+        required: isBuy
+          ? `Net ratio >= +${config.bodyMomentumThreshold.toFixed(2)}`
+          : `Net ratio <= -${config.bodyMomentumThreshold.toFixed(2)}`,
+        actual: `Net ${bodyMomentum.netRatio >= 0 ? '+' : ''}${bodyMomentum.netRatio.toFixed(2)} (${bodyMomentum.bullSharePct.toFixed(0)}% bull)`,
+        detail: 'Measures cumulative bullish vs bearish candle body expansion over recent closed bars.',
+      },
+      {
+        id: 'PIVOT_STRUCTURE',
+        label: config.pivotSource === 'HOURLY_PRIOR_BAR' ? `Hourly Pivot Point Structure (${dir})` : `Daily Pivot Point Structure (${dir})`,
+        category: 'STRUCTURE',
+        passed: pivotAnalysis.passed,
+        required: `Room >= ${config.minPivotRoomR}R (or cleared R3/S3) & aligned vs PP`,
+        actual: pivotAnalysis.actualText,
+        detail: 'Verifies price clears pivot structure with sufficient room before R1/R2/R3 (BUY) or S1/S2/S3 (SELL) opposition.',
+      },
+      {
+        id: 'DAILY_BOX_ADR',
+        label: `Daily Range Box & ADR (${config.adrPeriod}D) Exhaustion`,
+        category: 'STRUCTURE',
+        passed: adrNotExhausted && rangeBoxOk,
+        required: isBuy
+          ? `ADR <= ${config.maxAdrConsumedPct}% & Box <= 88%`
+          : `ADR <= ${config.maxAdrConsumedPct}% & Box >= 12%`,
+        actual: `ADR ${adrConsumedPct.toFixed(1)}% · Box Pos ${dailyRangeBox.positionPct.toFixed(0)}%`,
+        detail: 'Blocks entries into exhausted daily ranges where upside/downside ADR expansion is depleted.',
+      },
+    ];
+  };
 
-  const exitPlanSummary = `TP ${config.targetRiskReward.toFixed(1)}R · ${
-    config.enableBreakEven ? `Break-Even @ +${config.breakEvenTriggerR.toFixed(1)}R` : 'BE Off'
-  } · ${
-    config.enableTrailingStop ? `Trailing @ +${config.trailingStartR.toFixed(2)}R (${config.trailingStepR.toFixed(2)}R step)` : 'Trail Off'
-  }`;
+  const buyRules = buildRulesForDirection('BUY');
+  const sellRules = buildRulesForDirection('SELL');
+  const buyScore = buyRules.filter((r) => r.passed).length;
+  const sellScore = sellRules.filter((r) => r.passed).length;
+
+  let evaluatedDirection: TradeDirection;
+  if (buyScore > sellScore) {
+    evaluatedDirection = 'BUY';
+  } else if (sellScore > buyScore) {
+    evaluatedDirection = 'SELL';
+  } else if (htfBias === 'BULLISH') {
+    evaluatedDirection = 'BUY';
+  } else if (htfBias === 'BEARISH') {
+    evaluatedDirection = 'SELL';
+  } else if (emaBull && !emaBear) {
+    evaluatedDirection = 'BUY';
+  } else if (emaBear && !emaBull) {
+    evaluatedDirection = 'SELL';
+  } else if (Number.isFinite(emaFast) && Number.isFinite(emaSlow) && emaFast !== emaSlow) {
+    evaluatedDirection = emaFast > emaSlow ? 'BUY' : 'SELL';
+  } else if (bodyMomentum.netRatio !== 0) {
+    evaluatedDirection = bodyMomentum.netRatio > 0 ? 'BUY' : 'SELL';
+  } else {
+    evaluatedDirection = bar.close >= bar.open ? 'BUY' : 'SELL';
+  }
+
+  const rules = evaluatedDirection === 'BUY' ? buyRules : sellRules;
+  const matchingScore = evaluatedDirection === 'BUY' ? buyScore : sellScore;
+  const opposingScore = evaluatedDirection === 'BUY' ? sellScore : buyScore;
+  const activeGeom = evaluatedDirection === 'BUY' ? buyGeom : sellGeom;
 
   const warmupComplete =
     lastIdx >= Math.max(config.emaSlowPeriod, config.smaConfirmPeriod) &&
@@ -496,89 +637,24 @@ export function evaluateConfluenceAtBar(params: {
         ? `Insufficient closed ${config.contextTimeframe} context candles (${htfClosed.length}/${requiredClosedBars} required for HTF trend context).`
         : null;
 
-  // Directional Bias Scoring across all 9 strategy criteria (purely informational; never authorizes entry without allPassed)
-  const closedGateOk = bar.isClosed === true && lastIdx >= Math.max(config.emaSlowPeriod, config.smaConfirmPeriod);
-  const bullEngulfOk = engulfing.type === 'BULLISH_ENGULFING' && engulfing.bodyEngulfed;
-  const bearEngulfOk = engulfing.type === 'BEARISH_ENGULFING' && engulfing.bodyEngulfed;
-  const bullVolOk = engulfing.type === 'BULLISH_ENGULFING' && engulfing.volumeExceedsAllFive;
-  const bearVolOk = engulfing.type === 'BEARISH_ENGULFING' && engulfing.volumeExceedsAllFive;
-  const htfBullOk = htfBias === 'BULLISH';
-  const htfBearOk = htfBias === 'BEARISH';
+  const dataReady = bar.isClosed === true && warmupComplete && !insufficientDataReason;
+  const hasStrictLead = matchingScore > opposingScore;
+  const entryEligible = dataReady && hasStrictLead && matchingScore >= requiredThreshold;
+  const signal: TradeDirection | 'NONE' = entryEligible ? evaluatedDirection : 'NONE';
 
-  // Directional pivot assessment per side using actual SL/entry if candidateDir matches, else candle/ATR risk envelope
-  const fallbackRiskDist = Math.max(
-    (bar.high - bar.low) + buffer,
-    atr * (1 + config.slAtrBufferMultiplier),
-    spec.point * Math.max(10, spec.stopsLevel)
-  );
-  const buyRefEntry = spec.ask > 0 ? spec.ask : bar.close;
-  const buyRiskDist = candidateDir === 'BUY' && entryPrice !== null && stopLoss !== null
-    ? entryPrice - stopLoss
-    : fallbackRiskDist;
-  const nextBuyRes = [activePivots.r1, activePivots.r2, activePivots.r3].find((lvl) => lvl > buyRefEntry) ?? activePivots.r3;
-  const buyRoomR = buyRiskDist > 0 ? (nextBuyRes - buyRefEntry) / buyRiskDist : 0;
-  const buyPivotOk = (bar.close >= activePivots.pp || bar.close >= activePivots.s1) && buyRoomR >= config.minPivotRoomR;
+  const invalidationSummary =
+    evaluatedDirection === 'BUY'
+      ? `Invalidated on close below structural low / SL ${activeGeom.stopLoss.toFixed(spec.digits)} or bearish EMA${config.emaFastPeriod}/${config.emaSlowPeriod} cross.`
+      : `Invalidated on close above structural high / SL ${activeGeom.stopLoss.toFixed(spec.digits)} or bullish EMA${config.emaFastPeriod}/${config.emaSlowPeriod} cross.`;
 
-  const sellRefEntry = spec.bid > 0 ? spec.bid : bar.close;
-  const sellRiskDist = candidateDir === 'SELL' && entryPrice !== null && stopLoss !== null
-    ? stopLoss - entryPrice
-    : fallbackRiskDist;
-  const nextSellSup = [activePivots.s1, activePivots.s2, activePivots.s3].find((lvl) => lvl < sellRefEntry) ?? activePivots.s3;
-  const sellRoomR = sellRiskDist > 0 ? (sellRefEntry - nextSellSup) / sellRiskDist : 0;
-  const sellPivotOk = (bar.close <= activePivots.pp || bar.close <= activePivots.r1) && sellRoomR >= config.minPivotRoomR;
+  const exitPlanSummary = `TP ${config.targetRiskReward.toFixed(1)}R · ${
+    config.enableBreakEven ? `Break-Even @ +${config.breakEvenTriggerR.toFixed(1)}R` : 'BE Off'
+  } · ${
+    config.enableTrailingStop ? `Trailing @ +${config.trailingStartR.toFixed(2)}R (${config.trailingStepR.toFixed(2)}R step)` : 'Trail Off'
+  }`;
 
-  const buyRangeOk = adrNotExhausted && (!config.requireDailyRangePositionFilter || dailyRangeBox.positionPct <= 88);
-  const sellRangeOk = adrNotExhausted && (!config.requireDailyRangePositionFilter || dailyRangeBox.positionPct >= 12);
-
-  const buyScore = [
-    closedGateOk,
-    bullEngulfOk,
-    bullVolOk,
-    emaBull,
-    smaBull,
-    htfBullOk,
-    momentumBull,
-    buyPivotOk,
-    buyRangeOk,
-  ].filter(Boolean).length;
-
-  const sellScore = [
-    closedGateOk,
-    bearEngulfOk,
-    bearVolOk,
-    emaBear,
-    smaBear,
-    htfBearOk,
-    momentumBear,
-    sellPivotOk,
-    sellRangeOk,
-  ].filter(Boolean).length;
-
-  let biasDir: TradeDirection;
-  if (allPassed && candidateDir) {
-    biasDir = candidateDir;
-  } else if (buyScore > sellScore) {
-    biasDir = 'BUY';
-  } else if (sellScore > buyScore) {
-    biasDir = 'SELL';
-  } else if (htfBias === 'BULLISH') {
-    biasDir = 'BUY';
-  } else if (htfBias === 'BEARISH') {
-    biasDir = 'SELL';
-  } else if (emaBull && !emaBear) {
-    biasDir = 'BUY';
-  } else if (emaBear && !emaBull) {
-    biasDir = 'SELL';
-  } else if (Number.isFinite(emaFast) && Number.isFinite(emaSlow) && emaFast !== emaSlow) {
-    biasDir = emaFast > emaSlow ? 'BUY' : 'SELL';
-  } else if (bodyMomentum.netRatio !== 0) {
-    biasDir = bodyMomentum.netRatio > 0 ? 'BUY' : 'SELL';
-  } else {
-    biasDir = bar.close >= bar.open ? 'BUY' : 'SELL';
-  }
-
-  const biasScore = biasDir === 'BUY' ? buyScore : sellScore;
   const basisParts = [
+    `${accountMode} Req ${requiredThreshold}/${rules.length}`,
     `${config.contextTimeframe} ${htfBias}`,
     Number.isFinite(emaFast) && Number.isFinite(emaSlow)
       ? (emaFast >= emaSlow ? `EMA${config.emaFastPeriod}>EMA${config.emaSlowPeriod}` : `EMA${config.emaFastPeriod}<EMA${config.emaSlowPeriod}`)
@@ -590,15 +666,21 @@ export function evaluateConfluenceAtBar(params: {
     symbol: spec.symbol,
     timeframe: config.executionTimeframe,
     contextTimeframe: config.contextTimeframe,
+    accountMode,
     evaluatedAtMs: nowMs,
-    signal: allPassed ? candidateDir! : 'NONE',
-    passedCount,
+    signal,
+    evaluatedDirection,
+    passedCount: matchingScore,
     totalRules: rules.length,
+    requiredThreshold,
+    buyScore,
+    sellScore,
+    matchingScore,
     rules,
-    entryPrice: candidateDir ? entryPrice : null,
-    stopLoss: candidateDir ? stopLoss : null,
-    takeProfit: candidateDir ? takeProfit : null,
-    stopDistancePoints,
+    entryPrice: entryEligible ? activeGeom.entryPrice : null,
+    stopLoss: entryEligible ? activeGeom.stopLoss : null,
+    takeProfit: entryEligible ? activeGeom.takeProfit : null,
+    stopDistancePoints: entryEligible ? activeGeom.stopDistancePoints : null,
     invalidationSummary,
     exitPlanSummary,
     snapshot,
@@ -610,13 +692,15 @@ export function evaluateConfluenceAtBar(params: {
       insufficientDataReason,
     },
     directionalBias: {
-      direction: biasDir,
-      score: biasScore,
+      direction: evaluatedDirection,
+      score: matchingScore,
       buyScore,
       sellScore,
       totalRules: rules.length,
-      entryEligible: allPassed,
+      requiredThreshold,
+      entryEligible,
       basis: basisParts.join(' · '),
     },
   };
 }
+

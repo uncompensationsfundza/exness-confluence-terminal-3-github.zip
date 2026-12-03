@@ -653,7 +653,11 @@ export default function App() {
           )}
 
           {activeTab === 'STRATEGY' && (
-            <StrategySettingsView strategy={strategy} onSave={handleSaveStrategy} />
+            <StrategySettingsView
+              strategy={strategy}
+              requestedMode={workspace.requestedMode}
+              onSave={handleSaveStrategy}
+            />
           )}
 
           {activeTab === 'RISK' && (

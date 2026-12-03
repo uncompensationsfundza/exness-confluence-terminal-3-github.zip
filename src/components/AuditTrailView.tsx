@@ -105,6 +105,9 @@ export const AuditTrailView: React.FC<AuditTrailViewProps> = ({ entries }) => {
                   </div>
 
                   <div className="font-mono text-slate-500 tabular-nums shrink-0">
+                    {entry.matchingScore !== undefined
+                      ? `${entry.evaluatedDirection ?? entry.direction} ${entry.matchingScore}/${entry.totalRules ?? 9} (Req ${entry.requiredThreshold ?? (entry.accountMode === 'REAL' ? 6 : 5)}/${entry.totalRules ?? 9}) · `
+                      : ''}
                     {entry.accountMode} · {entry.timeframe}
                     {entry.executionTicket ? ` · #${entry.executionTicket}` : ''}
                   </div>
@@ -120,9 +123,35 @@ export const AuditTrailView: React.FC<AuditTrailViewProps> = ({ entries }) => {
                       <div>
                         Strategy: <span className="text-slate-900 dark:text-slate-200">{entry.strategyName || entry.timeframe}</span>
                       </div>
-                      <div className="md:col-span-2">
-                        Exact Reason: <span className="text-slate-900 dark:text-slate-200">{entry.exactReason || entry.summary}</span>
+                      <div>
+                        Confluence Score vs Threshold:{' '}
+                        <span className="text-slate-900 dark:text-slate-200 font-semibold">
+                          {entry.evaluatedDirection ?? entry.direction}{' '}
+                          {entry.matchingScore ?? entry.rules.filter((r) => r.passed).length}/
+                          {entry.totalRules ?? (entry.rules.length || 9)} (Required &gt;={' '}
+                          {entry.requiredThreshold ?? (entry.accountMode === 'REAL' ? 6 : 5)}/
+                          {entry.totalRules ?? (entry.rules.length || 9)} {entry.accountMode})
+                        </span>
+                        {entry.buyScore !== undefined && entry.sellScore !== undefined
+                          ? ` · BUY ${entry.buyScore} / SELL ${entry.sellScore}`
+                          : ''}
                       </div>
+                      <div>
+                        Exact Reason / Block Gate:{' '}
+                        <span className="text-slate-900 dark:text-slate-200">{entry.exactReason || entry.summary}</span>
+                      </div>
+                      {entry.conditionsPassed && entry.conditionsPassed.length > 0 && (
+                        <div className="md:col-span-2">
+                          Passed Rules ({entry.conditionsPassed.length}):{' '}
+                          <span className="text-emerald-500">{entry.conditionsPassed.join(', ')}</span>
+                        </div>
+                      )}
+                      {entry.conditionsFailed && entry.conditionsFailed.length > 0 && (
+                        <div className="md:col-span-2">
+                          Failed Rules ({entry.conditionsFailed.length}):{' '}
+                          <span className="text-amber-500">{entry.conditionsFailed.join('; ')}</span>
+                        </div>
+                      )}
                       {entry.diagnostic && (
                         <div className="md:col-span-2">
                           Diagnostic Status:{' '}
@@ -145,8 +174,10 @@ export const AuditTrailView: React.FC<AuditTrailViewProps> = ({ entries }) => {
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     <div>
                       <div className="font-semibold text-slate-800 dark:text-slate-200 mb-2">
-                        Deterministic Strategy Rules ({entry.rules.filter((r) => r.passed).length}/
-                        {entry.rules.length})
+                        Deterministic Strategy Rules ({entry.matchingScore ?? entry.rules.filter((r) => r.passed).length}/
+                        {entry.totalRules ?? entry.rules.length} · Req{' '}
+                        {entry.requiredThreshold ?? (entry.accountMode === 'REAL' ? 6 : 5)}/
+                        {entry.totalRules ?? (entry.rules.length || 9)})
                       </div>
                       <div className="space-y-1.5">
                         {entry.rules.map((r) => (

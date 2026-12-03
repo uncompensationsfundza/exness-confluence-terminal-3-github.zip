@@ -22,11 +22,21 @@ export interface DuplicateTrackerEntry {
   executedAtMs: number;
 }
 
-export function computeStrategySignature(strategy: StrategyConfig): string {
+export function computeStrategySignature(
+  strategy: StrategyConfig,
+  accountMode?: AccountMode
+): string {
+  const modeThr =
+    accountMode === 'REAL'
+      ? `THR(REAL:${Math.max(6, strategy.realMinConfluenceScore ?? 6)}/9)`
+      : accountMode === 'DEMO'
+        ? `THR(DEMO:${Math.max(5, strategy.demoMinConfluenceScore ?? 5)}/9)`
+        : `THR(D${Math.max(5, strategy.demoMinConfluenceScore ?? 5)}:R${Math.max(6, strategy.realMinConfluenceScore ?? 6)})`;
   return [
     'ExnessConfluenceV1',
     strategy.executionTimeframe,
     strategy.contextTimeframe,
+    modeThr,
     `EMA(${strategy.emaFastPeriod},${strategy.emaSlowPeriod},${strategy.emaMacroPeriod})`,
     `SMA(${strategy.smaConfirmPeriod})`,
     `MOM(${strategy.bodyMomentumLookback},${strategy.bodyMomentumThreshold})`,
@@ -243,6 +253,46 @@ export function evaluateRiskAndSize(params: {
   const nowMs = params.nowMs ?? Date.now();
   const strategySignature = params.strategySignature ?? `ExnessConfluenceV1:${signalEval.timeframe}:${signalEval.contextTimeframe}`;
   const checks: ConfluenceRuleResult[] = [];
+
+  // 0. Closed-Candle / Warm-up & Mode Confluence Threshold Guard
+  const expectedThreshold = requestedMode === 'REAL'
+    ? Math.max(6, signalEval.requiredThreshold ?? 6)
+    : Math.max(5, signalEval.requiredThreshold ?? 5);
+  const buyScore = signalEval.buyScore ?? signalEval.directionalBias?.buyScore ?? 0;
+  const sellScore = signalEval.sellScore ?? signalEval.directionalBias?.sellScore ?? 0;
+  const matchingScore =
+    signalEval.signal === 'BUY'
+      ? buyScore
+      : signalEval.signal === 'SELL'
+        ? sellScore
+        : signalEval.matchingScore ?? signalEval.passedCount;
+  const opposingScore =
+    signalEval.signal === 'BUY'
+      ? sellScore
+      : signalEval.signal === 'SELL'
+        ? buyScore
+        : 0;
+  const dataQualityOk =
+    signalEval.dataQuality === undefined ||
+    (signalEval.dataQuality.hasValidClosedBar && signalEval.dataQuality.warmupComplete);
+  const confluenceThresholdOk =
+    signalEval.signal !== 'NONE' &&
+    dataQualityOk &&
+    matchingScore >= expectedThreshold &&
+    matchingScore > opposingScore;
+
+  checks.push({
+    id: 'CONFLUENCE_THRESHOLD_GUARD',
+    label: `${requestedMode} Confluence Threshold & Warm-up`,
+    category: 'RISK',
+    passed: confluenceThresholdOk,
+    required: `${requestedMode} >= ${expectedThreshold}/9 (strict directional lead + closed/warmed data)`,
+    actual:
+      signalEval.signal === 'NONE'
+        ? `Bias-only (${signalEval.evaluatedDirection ?? 'NONE'} ${matchingScore}/9 · BUY ${buyScore}/9 · SELL ${sellScore}/9)`
+        : `${signalEval.signal} ${matchingScore}/9 (BUY ${buyScore}/9 · SELL ${sellScore}/9 · Warmup ${dataQualityOk ? 'OK' : 'INCOMPLETE'})`,
+    detail: 'Blocks bias-only signals, sub-threshold scores, mismatched BUY/SELL scores, and incomplete candle warm-up.',
+  });
 
   // 1. Emergency Stop Check
   checks.push({

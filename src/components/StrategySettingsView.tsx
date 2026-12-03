@@ -1,15 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import { RotateCcw, Save } from 'lucide-react';
-import { StrategyConfig, Timeframe } from '../types/trading';
+import { AccountMode, StrategyConfig, Timeframe } from '../types/trading';
 import { DEFAULT_STRATEGY_CONFIG } from '../engine/strategy';
 
 interface StrategySettingsViewProps {
   strategy: StrategyConfig;
+  requestedMode?: AccountMode;
   onSave: (updated: StrategyConfig) => Promise<void>;
 }
 
 export const StrategySettingsView: React.FC<StrategySettingsViewProps> = ({
   strategy,
+  requestedMode = 'DEMO',
   onSave,
 }) => {
   const [draft, setDraft] = useState<StrategyConfig>(strategy);
@@ -71,6 +73,69 @@ export const StrategySettingsView: React.FC<StrategySettingsViewProps> = ({
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+        {/* Execution Confluence Thresholds (DEMO vs REAL) */}
+        <div className="lg:col-span-2 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="font-semibold text-sm">
+              Execution Confluence Thresholds (DEMO vs REAL)
+            </h3>
+            <span
+              className={`font-mono font-semibold ${
+                requestedMode === 'REAL' ? 'text-amber-500' : 'text-emerald-500'
+              }`}
+            >
+              Active Mode: {requestedMode} (Req{' '}
+              {requestedMode === 'REAL'
+                ? Math.max(6, draft.realMinConfluenceScore ?? 6)
+                : Math.max(5, draft.demoMinConfluenceScore ?? 5)}
+              /9)
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-slate-500 mb-1">
+                DEMO Testing Min Confluence Score (5–9 / 9)
+              </label>
+              <input
+                type="number"
+                min={5}
+                max={9}
+                value={draft.demoMinConfluenceScore ?? 5}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    demoMinConfluenceScore: Math.max(5, Math.min(9, Number(e.target.value) || 5)),
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-500 mb-1">
+                REAL Account Min Confluence Score (6–9 / 9)
+              </label>
+              <input
+                type="number"
+                min={6}
+                max={9}
+                value={draft.realMinConfluenceScore ?? 6}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    realMinConfluenceScore: Math.max(6, Math.min(9, Number(e.target.value) || 6)),
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0F17] font-mono"
+              />
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-500">
+            BUY setups require matching BUY rule confluence; SELL setups require matching SELL rule
+            confluence. Bias-only signals below the active mode threshold (or any setup failing closed-candle,
+            warm-up, freshness, duplicate, spread, margin, exposure, or drawdown checks) remain strictly blocked.
+          </p>
+        </div>
+
         {/* Timeframes & Trend Filters */}
         <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] p-4 space-y-3">
           <h3 className="font-semibold text-sm">Timeframes, EMA Filters &amp; SMA Confirmation</h3>

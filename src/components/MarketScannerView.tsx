@@ -260,6 +260,45 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                 ) : (
                   filtered.map(({ spec, evaluation, diagnostic }) => {
                     const isSelected = selectedItem?.spec.symbol === spec.symbol;
+                    const modeLabel = evaluation.accountMode ?? requestedMode;
+                    const reqThreshold =
+                      evaluation.requiredThreshold ??
+                      evaluation.directionalBias?.requiredThreshold ??
+                      (modeLabel === 'REAL' ? 6 : 5);
+                    const evalDir =
+                      evaluation.signal !== 'NONE'
+                        ? evaluation.signal
+                        : (evaluation.evaluatedDirection ??
+                          evaluation.directionalBias?.direction ??
+                          (evaluation.snapshot.htfBias === 'BEARISH' ? 'SELL' : 'BUY'));
+                    const matchScore =
+                      evaluation.matchingScore ??
+                      evaluation.directionalBias?.score ??
+                      evaluation.passedCount;
+                    const buyScore = evaluation.buyScore ?? evaluation.directionalBias?.buyScore ?? 0;
+                    const sellScore = evaluation.sellScore ?? evaluation.directionalBias?.sellScore ?? 0;
+                    const totalRules = evaluation.directionalBias?.totalRules ?? evaluation.totalRules;
+                    const cat = diagnostic?.category;
+                    const isBlocked =
+                      cat === 'RISK_OR_MARGIN_REJECTION' ||
+                      cat === 'DUPLICATE_SIGNAL' ||
+                      cat === 'EXECUTION_ERROR';
+                    const isInsufficientData = cat === 'MARKET_DATA_UNAVAILABLE';
+                    const isEntryReady =
+                      evaluation.signal !== 'NONE' && !isBlocked && !isInsufficientData;
+
+                    const colorClass = isInsufficientData
+                      ? 'text-amber-500'
+                      : isBlocked
+                        ? 'text-amber-500'
+                        : isEntryReady
+                          ? evalDir === 'BUY'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-red-600 dark:text-red-400'
+                          : evalDir === 'BUY'
+                            ? 'text-emerald-600/80 dark:text-emerald-400/80'
+                            : 'text-red-600/80 dark:text-red-400/80';
+
                     return (
                       <tr
                         key={spec.symbol}
@@ -273,7 +312,7 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                             : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                         }`}
                       >
-                        <td className="px-3 py-2">
+                        <td className="px-3 py-2" title={`${spec.symbol} — ${spec.description}`}>
                           <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
                             {spec.symbol}
                           </div>
@@ -295,48 +334,21 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                         <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
                           {evaluation.snapshot.adrConsumedPct.toFixed(0)}%
                         </td>
-                        <td className="px-2 py-2 text-right font-mono tabular-nums" title="Strict entry confluence rules met">
-                          {evaluation.passedCount}/{evaluation.totalRules}
+                        <td
+                          className="px-2 py-2 text-right font-mono tabular-nums"
+                          title={`${evalDir} ${matchScore}/${totalRules} (BUY ${buyScore}/${totalRules} · SELL ${sellScore}/${totalRules} · ${modeLabel} Req ${reqThreshold}/${totalRules})`}
+                        >
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">
+                            {matchScore}/{totalRules}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            Req {reqThreshold}/{totalRules}
+                          </div>
                         </td>
                         <td className="px-3 py-2 text-right font-mono">
-                          {(() => {
-                            const cat = diagnostic?.category;
-                            const isBlocked =
-                              cat === 'RISK_OR_MARGIN_REJECTION' ||
-                              cat === 'DUPLICATE_SIGNAL' ||
-                              cat === 'EXECUTION_ERROR';
-                            const isInsufficientData = cat === 'MARKET_DATA_UNAVAILABLE';
-                            const biasDir =
-                              evaluation.signal !== 'NONE'
-                                ? evaluation.signal
-                                : (evaluation.directionalBias?.direction ??
-                                  (evaluation.snapshot.htfBias === 'BEARISH' ? 'SELL' : 'BUY'));
-                            const biasScore =
-                              evaluation.signal !== 'NONE'
-                                ? evaluation.passedCount
-                                : (evaluation.directionalBias?.score ?? 0);
-                            const totalRules = evaluation.directionalBias?.totalRules ?? evaluation.totalRules;
-                            const isEntryReady =
-                              evaluation.signal !== 'NONE' && !isBlocked && !isInsufficientData;
-
-                            const colorClass = isInsufficientData
-                              ? 'text-amber-500'
-                              : isBlocked
-                                ? 'text-amber-500'
-                                : isEntryReady
-                                  ? biasDir === 'BUY'
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : 'text-red-600 dark:text-red-400'
-                                  : biasDir === 'BUY'
-                                    ? 'text-emerald-600/80 dark:text-emerald-400/80'
-                                    : 'text-red-600/80 dark:text-red-400/80';
-
-                            return (
-                              <span className={`font-semibold ${colorClass}`}>
-                                {biasDir} {biasScore}/{totalRules}
-                              </span>
-                            );
-                          })()}
+                          <span className={`font-semibold ${colorClass}`}>
+                            {evalDir} {matchScore}/{totalRules}
+                          </span>
                           {diagnostic && (
                             <div
                               className={`text-[10px] truncate max-w-[155px] ml-auto ${
@@ -422,40 +434,50 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                   </div>
                 </div>
 
-                {/* Directional Bias vs Strict Entry Eligibility Strip */}
+                {/* Directional Bias vs Threshold Entry Eligibility Strip */}
                 {(() => {
-                  const bias = selectedItem.evaluation.directionalBias;
+                  const ev = selectedItem.evaluation;
+                  const bias = ev.directionalBias;
+                  const modeLabel = ev.accountMode ?? requestedMode;
+                  const reqThreshold =
+                    ev.requiredThreshold ??
+                    bias?.requiredThreshold ??
+                    (modeLabel === 'REAL' ? 6 : 5);
+                  const evalDir =
+                    ev.signal !== 'NONE'
+                      ? ev.signal
+                      : (ev.evaluatedDirection ?? bias?.direction ?? 'BUY');
+                  const matchScore = ev.matchingScore ?? bias?.score ?? ev.passedCount;
+                  const buyScore = ev.buyScore ?? bias?.buyScore ?? 0;
+                  const sellScore = ev.sellScore ?? bias?.sellScore ?? 0;
+                  const totalRules = ev.totalRules;
                   const cat = selectedItem.diagnostic?.category;
                   const isDataWarn =
                     cat === 'MARKET_DATA_UNAVAILABLE' ||
-                    (selectedItem.evaluation.dataQuality !== undefined &&
-                      (!selectedItem.evaluation.dataQuality.hasValidClosedBar ||
-                        !selectedItem.evaluation.dataQuality.warmupComplete));
+                    (ev.dataQuality !== undefined &&
+                      (!ev.dataQuality.hasValidClosedBar || !ev.dataQuality.warmupComplete));
                   const isBlocked =
                     cat === 'RISK_OR_MARGIN_REJECTION' ||
                     cat === 'DUPLICATE_SIGNAL' ||
                     cat === 'EXECUTION_ERROR';
-                  const entryEligible =
-                    selectedItem.evaluation.signal !== 'NONE' && !isDataWarn && !isBlocked;
+                  const entryEligible = ev.signal !== 'NONE' && !isDataWarn && !isBlocked;
 
                   return (
                     <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-2 text-xs font-mono">
                       <div className="px-3 py-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F17] flex items-center justify-between gap-2">
-                        <span className="text-slate-500">Directional Bias:</span>
+                        <span className="text-slate-500">Directional Score:</span>
                         <span
                           className={`font-semibold ${
-                            (bias?.direction ?? 'BUY') === 'BUY'
-                              ? 'text-emerald-500'
-                              : 'text-red-500'
+                            evalDir === 'BUY' ? 'text-emerald-500' : 'text-red-500'
                           }`}
                         >
-                          {bias
-                            ? `${bias.direction} ${bias.score}/${bias.totalRules} (BUY ${bias.buyScore} · SELL ${bias.sellScore})`
-                            : `${selectedItem.evaluation.snapshot.htfBias}`}
+                          {`${evalDir} ${matchScore}/${totalRules} (BUY ${buyScore} · SELL ${sellScore})`}
                         </span>
                       </div>
                       <div className="px-3 py-2 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0F17] flex items-center justify-between gap-2">
-                        <span className="text-slate-500">Entry Eligibility:</span>
+                        <span className="text-slate-500">
+                          Entry Eligibility ({modeLabel} &gt;= {reqThreshold}/{totalRules}):
+                        </span>
                         <span
                           className={`font-semibold ${
                             isDataWarn
@@ -472,8 +494,8 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                             : isBlocked
                               ? 'BLOCKED'
                               : entryEligible
-                                ? `ELIGIBLE (${selectedItem.evaluation.passedCount}/${selectedItem.evaluation.totalRules})`
-                                : `NOT ELIGIBLE (${selectedItem.evaluation.passedCount}/${selectedItem.evaluation.totalRules})`}
+                                ? `ELIGIBLE (${evalDir} ${matchScore}/${totalRules})`
+                                : `BIAS ONLY (${matchScore}/${totalRules} < ${reqThreshold}/${totalRules})`}
                         </span>
                       </div>
                     </div>
@@ -611,9 +633,10 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
                 <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] p-3">
                   <div className="text-[11px] text-slate-500 mb-1">Entry &amp; Risk Geometry</div>
                   <div className="font-mono text-sm font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                    {selectedItem.evaluation.entryPrice !== null
+                    {selectedItem.evaluation.signal !== 'NONE' &&
+                    selectedItem.evaluation.entryPrice !== null
                       ? `${selectedItem.evaluation.signal} @ ${selectedItem.evaluation.entryPrice.toFixed(selectedItem.spec.digits)}`
-                      : 'Waiting for Setup'}
+                      : 'Setup Not Eligible'}
                   </div>
                   <div className="text-xs text-slate-500 font-mono mt-1 tabular-nums">
                     SL{' '}
@@ -649,8 +672,13 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = ({
               <div className="border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-[#111827] overflow-hidden">
                 <div className="flex items-center justify-between px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs">
                   <span className="font-semibold">
-                    Deterministic Confluence Rules ({selectedItem.evaluation.passedCount}/
-                    {selectedItem.evaluation.totalRules} Passed)
+                    Deterministic Confluence Rules ({selectedItem.evaluation.evaluatedDirection ?? selectedItem.evaluation.directionalBias?.direction ?? 'BUY'}:{' '}
+                    {selectedItem.evaluation.matchingScore ?? selectedItem.evaluation.passedCount}/
+                    {selectedItem.evaluation.totalRules} Passed · Req &gt;={' '}
+                    {selectedItem.evaluation.requiredThreshold ??
+                      ((selectedItem.evaluation.accountMode ?? requestedMode) === 'REAL' ? 6 : 5)}
+                    /{selectedItem.evaluation.totalRules}{' '}
+                    {selectedItem.evaluation.accountMode ?? requestedMode})
                   </span>
                   <span className="font-mono text-slate-500">
                     Closed-Candle Evaluation · {selectedItem.evaluation.timeframe} /{' '}
